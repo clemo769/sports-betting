@@ -6,6 +6,7 @@ import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from collections.abc import Mapping
+from typing import Any, TypeGuard, TypedDict
 
 import pandas as pd
 import requests
@@ -25,7 +26,27 @@ LEAGUE_FILES = {
 }
 
 
-def source_snapshot_metadata(season: str, league: str) -> dict:
+class SourceSnapshotMetadata(TypedDict):
+    source_available_ts: str
+    source_available_ref: str
+    source_published_ts: str | None
+    snapshot_available_at: str
+    availability_basis: str
+    source_repository: str
+    source_file_path: str
+    source_snapshot_id: str
+    source_commit_sha: str
+
+
+def _is_json_object(value: object) -> TypeGuard[dict[str, Any]]:
+    return isinstance(value, dict)
+
+
+def _is_json_array(value: object) -> TypeGuard[list[object]]:
+    return isinstance(value, list)
+
+
+def source_snapshot_metadata(season: str, league: str) -> SourceSnapshotMetadata:
     """Return the public repository update timestamp for the source file.
 
     This is the GitHub commit time for the file snapshot, not the match event
@@ -39,12 +60,17 @@ def source_snapshot_metadata(season: str, league: str) -> dict:
         timeout=30,
     )
     response.raise_for_status()
-    commits = response.json()
-    if not commits or not commits[0].get("commit", {}).get("committer", {}).get("date"):
+    commits: object = response.json()
+    if not _is_json_array(commits) or not commits or not _is_json_object(commits[0]):
         raise RuntimeError(f"No public commit timestamp found for OpenFootball file {path}")
     commit = commits[0]
+    commit_data = commit.get("commit")
+    committer = commit_data.get("committer") if _is_json_object(commit_data) else None
+    commit_date = committer.get("date") if _is_json_object(committer) else None
+    if not isinstance(commit_date, str) or not commit_date:
+        raise RuntimeError(f"No public commit timestamp found for OpenFootball file {path}")
     commit_timestamp = datetime.fromisoformat(
-        commit["commit"]["committer"]["date"].replace("Z", "+00:00")
+        commit_date.replace("Z", "+00:00")
     )
     if commit_timestamp.tzinfo is None or commit_timestamp.utcoffset() is None:
         raise RuntimeError(f"OpenFootball commit timestamp for {path} is not timezone-aware")
@@ -78,17 +104,17 @@ def fdco_season(season: str) -> str:
     return f"{start_year[-2:]}{end_year[-2:]}"
 
 
-def canonical_team(name):
+def canonical_team(name: str | None) -> str | None:
     return team_identity_evidence(name, strip_fc_suffix=True)["resolved_name"]
 
 
-def _venue_value(match: dict, key_names: tuple[str, ...]) -> str | None:
+def _venue_value(match: Mapping[str, Any], key_names: tuple[str, ...]) -> str | None:
     venue = match.get("venue")
     for key in key_names:
         value = match.get(key)
         if value is not None and str(value).strip():
             return str(value).strip()
-        if isinstance(venue, dict):
+        if _is_json_object(venue):
             value = venue.get(key)
             if value is not None and str(value).strip():
                 return str(value).strip()
@@ -108,15 +134,22 @@ def fetch_matches(
     response = requests.get(url, timeout=30)
     response.raise_for_status()
     snapshot_bytes = response.content
-    payload = response.json()
-    matches = payload.get("matches")
-    if not isinstance(matches, list):
+    payload: object = response.json()
+    if not _is_json_object(payload):
+        raise RuntimeError("OpenFootball response is not a JSON object")
+    matches_value: object = payload.get("matches")
+    if not _is_json_array(matches_value):
         raise RuntimeError("OpenFootball response does not contain a matches list")
+    matches: list[dict[str, Any]] = []
+    for match in matches_value:
+        if not _is_json_object(match):
+            raise RuntimeError("OpenFootball matches list contains a non-object record")
+        matches.append(match)
 
     ingest_ts = datetime.now(timezone.utc).isoformat()
     snapshot_sha256 = hashlib.sha256(snapshot_bytes).hexdigest()
-    rows = []
-    unresolved_event_times = []
+    rows: list[dict[str, Any]] = []
+    unresolved_event_times: list[dict[str, str | None]] = []
     for index, match in enumerate(matches):
         home_identity = team_identity_evidence(match.get("team1"), strip_fc_suffix=True)
         away_identity = team_identity_evidence(match.get("team2"), strip_fc_suffix=True)
@@ -170,8 +203,8 @@ def fetch_matches(
                 "resolution_error": resolution_error,
             })
 
-        score = match.get("score") or {}
-        full_time = score.get("ft") or [None, None]
+        score: dict[str, Any] = match.get("score") or {}
+        full_time: list[Any] = score.get("ft") or [None, None]
         raw_reference = json.dumps({
             "provider": "openfootball",
             "source_repository": snapshot["source_repository"],
@@ -248,12 +281,6 @@ def fetch_matches(
                 "evidence_fields": ["score.ft"],
                 "reason": None if full_time[0] is not None and full_time[1] is not None else "full_time_score_missing",
             },
-            "result_finality": {
-                "status": "final" if full_time[0] is not None and full_time[1] is not None else "unknown",
-                "evidence_basis": "openfootball_score_ft",
-                "evidence_fields": ["score.ft"],
-                "reason": None if full_time[0] is not None and full_time[1] is not None else "full_time_score_missing",
-            },
             "source": "openfootball",
             "source_id": source_id,
             "source_event_ts": event_time_text,
@@ -302,7 +329,7 @@ def fetch_matches(
     return output
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--season", default="2023-24")
     parser.add_argument("--league", default="premier-league")

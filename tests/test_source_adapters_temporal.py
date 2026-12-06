@@ -376,6 +376,40 @@ def test_openfootball_preserves_raw_event_and_snapshot_provenance(monkeypatch, t
     assert ast.literal_eval(second["result_finality"])["status"] == "unknown"
 
 
+@pytest.mark.parametrize(
+    ("payload", "expected_error"),
+    [
+        ([], "response is not a JSON object"),
+        ({"matches": [None]}, "non-object record"),
+    ],
+)
+def test_openfootball_rejects_non_object_response_records(
+    monkeypatch, tmp_path, payload, expected_error
+):
+    class Response:
+        def __init__(self, value):
+            self.value = value
+            self.content = json.dumps(value).encode("utf-8")
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self.value
+
+    def mock_get(url, **kwargs):
+        if "api.github.com" in url:
+            return Response([{
+                "sha": "abc123",
+                "commit": {"committer": {"date": "2025-03-27T19:52:42Z"}},
+            }])
+        return Response(payload)
+
+    monkeypatch.setattr("scripts.fetch_openfootball.requests.get", mock_get)
+    with pytest.raises(RuntimeError, match=expected_error):
+        fetch_matches("2023-24", "premier-league", tmp_path)
+
+
 def test_openfootball_same_pinned_snapshot_has_deterministic_source_identity(monkeypatch, tmp_path):
     mock_get, _ = _openfootball_responses(commit_sha="commit-fixed")
     monkeypatch.setattr("scripts.fetch_openfootball.requests.get", mock_get)
