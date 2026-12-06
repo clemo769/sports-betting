@@ -36,7 +36,7 @@ def load_venue_metadata(path: Path) -> dict[str, dict[str, str]]:
         if not ({"venue_country", "venue_timezone"} & fieldnames):
             raise ValueError("venue metadata CSV requires venue_country or venue_timezone")
 
-        metadata_by_source_id = {}
+        metadata_by_source_id: dict[str, dict[str, str]] = {}
         for row in reader:
             normalized = {
                 key.strip().casefold(): (value or "").strip()
@@ -82,7 +82,7 @@ def resolve_venue_timezone(
     return None, "missing_venue_timezone"
 
 
-def resolve_local_event_time(local_event_time: datetime, timezone_name: str) -> datetime:
+def resolve_local_event_time(local_event_time: object, timezone_name: str) -> datetime:
     """Convert an unambiguous naive venue-local wall time to aware UTC."""
     if not isinstance(local_event_time, datetime):
         raise ValueError("local_event_time must be a datetime")
@@ -93,7 +93,7 @@ def resolve_local_event_time(local_event_time: datetime, timezone_name: str) -> 
     except (TypeError, ZoneInfoNotFoundError):
         raise ValueError(f"unknown IANA timezone: {timezone_name!r}") from None
 
-    valid_utc_instants = set()
+    valid_utc_instants: set[datetime] = set()
     for fold in (0, 1):
         candidate = local_event_time.replace(tzinfo=venue_zone, fold=fold)
         candidate_utc = candidate.astimezone(timezone.utc)

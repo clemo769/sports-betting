@@ -11,8 +11,10 @@ from src.db.as_of import (
     AsOfTarget,
 )
 from src.db.models import Match, ResultObservation, SourceRecord
+from src.db.result_finality import capture_observation_time, derive_provider_result_finality
+from src.db.result_finality import explicit_non_final_result_evidence
 from src.normalization.team_aliases import team_identity_evidence
-from src.source_evidence import build_source_row_evidence
+from src.source_evidence import build_source_row_evidence, canonical_content_sha256
 from src.temporal import PredictionMode
 
 
@@ -20,6 +22,7 @@ CUTOFF = datetime(2026, 11, 1, 10, 0, tzinfo=timezone.utc)
 TARGET_EVENT = datetime(2026, 11, 1, 11, 0, tzinfo=timezone.utc)
 HISTORICAL_EVENT = datetime(2026, 10, 1, 15, 0, tzinfo=timezone.utc)
 SNAPSHOT_SHA = "a" * 64
+SOURCE_RECORDS = {}
 
 
 class FakeAsOfRepository:
@@ -53,9 +56,22 @@ def make_match(*, match_id=None, event_time=HISTORICAL_EVENT, status="completed"
     )
 
 
+def test_select_rejects_non_uuid_target_match_id():
+    target = make_match(match_id="not-a-uuid", event_time=TARGET_EVENT)
+    service = AsOfSelectionService(FakeAsOfRepository(target))
+
+    with pytest.raises(AsOfSelectionError, match="target match must have a UUID match_id"):
+        service.select(
+            target,
+            prediction_cutoff=CUTOFF,
+            prediction_mode=PredictionMode.STRICT_PRE_MATCH,
+        )
+
+
 def make_source_record(
     match,
     *,
+    source="football-data.co.uk",
     source_id=None,
     available_at=CUTOFF - timedelta(minutes=1),
     basis="verified_access",
@@ -72,17 +88,29 @@ def make_source_record(
     source_record_id = source_record_id or uuid4()
     legacy_source_id = source_id or str(uuid4())
     snapshot_id = "snapshot-1" if basis == "snapshot" else f"test-snapshot-{source_record_id}"
-    raw_row = {
-        "date": match.event_time.date().isoformat(),
-        "time": match.event_time.strftime("%H:%M"),
-        "home_team": match.home_team,
-        "away_team": match.away_team,
-        "venue_name": "Test Ground",
-        "venue_country": "England",
-        "venue_timezone": "UTC",
-    }
+    if source == "openfootball":
+        raw_row = {
+            "date": match.event_time.date().isoformat(),
+            "time": match.event_time.strftime("%H:%M"),
+            "team1": match.home_team,
+            "team2": match.away_team,
+            "score": {"ft": [1, 0]},
+            "venue": {"name": "Test Ground", "country": "England", "timezone": "UTC"},
+        }
+    else:
+        raw_row = {
+            "Date": match.event_time.date().isoformat(),
+            "Time": match.event_time.strftime("%H:%M"),
+            "HomeTeam": match.home_team,
+            "AwayTeam": match.away_team,
+            "FTHG": "1",
+            "FTAG": "0",
+            "venue_name": "Test Ground",
+            "venue_country": "England",
+            "venue_timezone": "UTC",
+        }
     evidence = build_source_row_evidence(
-        source="test-provider",
+        source=source,
         legacy_source_id=legacy_source_id,
         snapshot_id=snapshot_id,
         snapshot_sha256=SNAPSHOT_SHA,
@@ -101,20 +129,22 @@ def make_source_record(
         },
     )
     evidence["revision"].update({"value": 1, "ordering_status": "unavailable"})
+    raw_date = raw_row.get("date", raw_row.get("Date"))
+    raw_time = raw_row.get("time", raw_row.get("Time"))
     raw_reference = json.dumps({
         "source_snapshot_id": snapshot_id,
         "source_snapshot_sha256": SNAPSHOT_SHA,
-        "source_event_date_raw": raw_row["date"],
-        "source_event_time_raw": raw_row["time"],
+        "source_event_date_raw": raw_date,
+        "source_event_time_raw": raw_time,
         "venue_name": "Test Ground",
         "venue_country": "England",
         "venue_timezone": "UTC",
         "timezone_resolution_basis": "test fixture explicit timezone",
         "source_row_evidence": evidence,
     }, sort_keys=True)
-    return SourceRecord(
+    record = SourceRecord(
         source_record_id=source_record_id,
-        source="test-provider",
+        source=source,
         source_id=legacy_source_id,
         source_revision=1,
         match_id=match.match_id,
@@ -128,6 +158,8 @@ def make_source_record(
         ingest_ts=CUTOFF + timedelta(days=1),
         raw_reference=raw_reference,
     )
+    SOURCE_RECORDS[source_record_id] = record
+    return record
 
 
 def make_observation(
@@ -141,11 +173,31 @@ def make_observation(
     status="observed",
     resolved_at=None,
 ):
+    result_payload = result_data or {"home_goals": 1, "away_goals": 0}
+    result_payload["observation_time_evidence"] = capture_observation_time(observed_at)
+    source_record = SOURCE_RECORDS.get(source_record_id)
+    if source_record is not None:
+        reference = json.loads(source_record.raw_reference)
+        evidence = reference["source_row_evidence"]
+        row_content = evidence["row"]["raw_content"]
+        if source_record.source == "openfootball":
+            row_content["score"]["ft"] = [result_payload["home_goals"], result_payload["away_goals"]]
+        else:
+            row_content["FTHG"] = str(result_payload["home_goals"])
+            row_content["FTAG"] = str(result_payload["away_goals"])
+        evidence["row"]["content_sha256"] = canonical_content_sha256(row_content)
+        source_record.raw_reference = json.dumps(reference, sort_keys=True)
+        result_payload["result_finality"] = derive_provider_result_finality(
+            source=source_record.source,
+            source_record_id=source_record.source_record_id,
+            raw_reference=source_record.raw_reference,
+            result_data=result_payload,
+        )
     return ResultObservation(
         result_observation_id=observation_id or uuid4(),
         match_id=match.match_id,
         source_record_id=source_record_id,
-        result_data=result_data or {"home_goals": 1, "away_goals": 0},
+        result_data=result_payload,
         observed_at=observed_at,
         observation_status=status,
         supersedes_observation_id=supersedes,
@@ -176,7 +228,7 @@ def attach_revision_evidence(
         source_file_path=None,
         filename="provider-data.json",
         row_locator={"type": "row", "value": str(record.source_record_id)},
-        raw_row_content={"source_id": record.source_id, "revision": record.source_revision},
+        raw_row_content=prior_evidence["row"]["raw_content"],
         availability={"status": "verified", "basis": "verified_access"},
         logical_identity_unavailable_reason="provider identity not supplied",
         adapter_enrichment=prior_evidence.get("adapter_enrichment"),
@@ -210,7 +262,16 @@ def attach_revision_evidence(
     return evidence["identity"]["snapshot_scoped_row_id"]
 
 
-def select(target, source_rows=(), observation_rows=(), *, mode=PredictionMode.STRICT_PRE_MATCH, cutoff=CUTOFF, extra_matches=()):
+def select(
+    target,
+    source_rows=(),
+    observation_rows=(),
+    *,
+    mode=PredictionMode.STRICT_PRE_MATCH,
+    cutoff=CUTOFF,
+    extra_matches=(),
+    include_target_result=False,
+):
     target_match = target if isinstance(target, Match) else None
     if isinstance(target, AsOfTarget):
         target_match = make_match(event_time=target.scheduled_event_time, status="scheduled")
@@ -249,6 +310,7 @@ def select(target, source_rows=(), observation_rows=(), *, mode=PredictionMode.S
         target,
         prediction_cutoff=cutoff,
         prediction_mode=mode,
+        include_target_result=include_target_result,
     )
 
 
@@ -435,10 +497,8 @@ def test_retrospective_unknown_availability_and_revision_ambiguity_are_separate(
 def test_independent_providers_corroborate_or_conflict_without_revision_linkage():
     target = make_match(event_time=TARGET_EVENT, status="scheduled")
     historical = make_match()
-    first_source = make_source_record(historical, source_id="first:1")
-    second_source = make_source_record(historical, source_id="second:1")
-    first_source.source = "provider-a"
-    second_source.source = "provider-b"
+    first_source = make_source_record(historical, source="football-data.co.uk", source_id="first:1")
+    second_source = make_source_record(historical, source="openfootball", source_id="second:1")
     first_observation = make_observation(
         historical, source_record_id=first_source.source_record_id,
         result_data={"home_goals": 1, "away_goals": 0},
@@ -628,6 +688,38 @@ def test_result_observation_recorded_after_cutoff_is_excluded():
     assert result.excluded_result_observations[0].reason == "observation_recorded_after_cutoff"
 
 
+def test_target_result_requires_explicit_later_label_selection():
+    target = make_match(event_time=TARGET_EVENT, status="scheduled")
+    label_cutoff = TARGET_EVENT + timedelta(hours=2)
+    source = make_source_record(target, available_at=CUTOFF - timedelta(minutes=1))
+    observation = make_observation(
+        target,
+        source_record_id=source.source_record_id,
+        observed_at=TARGET_EVENT + timedelta(minutes=30),
+    )
+
+    feature_selection = select(target, [(source, target)], [(observation, target)])
+    label_selection = select(
+        target,
+        [(source, target)],
+        [(observation, target)],
+        mode=PredictionMode.RETROSPECTIVE_RESEARCH,
+        cutoff=label_cutoff,
+        include_target_result=True,
+    )
+
+    assert feature_selection.selected_result_observations == ()
+    assert any(
+        item.reason == "target_match_result_excluded"
+        for item in feature_selection.excluded_result_observations
+    )
+    assert [item.result_observation_id for item in label_selection.selected_result_observations] == [
+        observation.result_observation_id
+    ]
+    assert label_selection.selected_result_observations[0].finality_status == "final"
+    assert label_selection.selected_result_observations[0].availability_status == "verified"
+
+
 def test_completed_mutable_match_without_source_metadata_does_not_admit_result():
     target = make_match(event_time=TARGET_EVENT, status="scheduled")
     historical = make_match(status="completed")
@@ -652,6 +744,142 @@ def test_completed_mutable_match_without_source_metadata_does_not_admit_result()
         and item.reason == "historical_match_metadata_unresolved"
         for item in result.excluded_result_observations
     )
+
+
+def test_prior_event_after_cutoff_is_excluded_even_when_result_timestamp_is_backdated():
+    target = make_match(event_time=TARGET_EVENT, status="scheduled")
+    future_prior = make_match(event_time=CUTOFF + timedelta(minutes=5), status="completed")
+    source = make_source_record(future_prior, available_at=CUTOFF - timedelta(minutes=2))
+    observation = make_observation(
+        future_prior,
+        source_record_id=source.source_record_id,
+        observed_at=CUTOFF - timedelta(minutes=1),
+    )
+
+    result = select(
+        target,
+        [(source, future_prior)],
+        [(observation, future_prior)],
+    )
+
+    assert result.selected_result_observations == ()
+    assert any(
+        item.record_id == observation.result_observation_id
+        and item.reason == "prior_event_not_before_prediction_cutoff"
+        for item in result.excluded_result_observations
+    )
+
+
+def test_observation_backdated_before_scheduled_event_is_excluded():
+    target = make_match(event_time=TARGET_EVENT, status="scheduled")
+    historical = make_match()
+    source = make_source_record(historical, available_at=CUTOFF - timedelta(minutes=3))
+    observation = make_observation(
+        historical,
+        source_record_id=source.source_record_id,
+        observed_at=HISTORICAL_EVENT - timedelta(seconds=1),
+    )
+
+    result = select(target, [(source, historical)], [(observation, historical)])
+
+    assert result.selected_result_observations == ()
+    assert any(
+        item.record_id == observation.result_observation_id
+        and item.reason == "observation_recorded_before_event"
+        for item in result.excluded_result_observations
+    )
+
+
+def test_observed_status_does_not_make_an_interim_score_final():
+    target = make_match(event_time=TARGET_EVENT, status="scheduled")
+    historical = make_match()
+    source = make_source_record(historical, available_at=CUTOFF - timedelta(minutes=2))
+    reference = json.loads(source.raw_reference)
+    raw_content = reference["source_row_evidence"]["row"]["raw_content"]
+    raw_content["fixture_state"] = "in_progress"
+    reference["source_row_evidence"]["row"]["content_sha256"] = canonical_content_sha256(raw_content)
+    source.raw_reference = json.dumps(reference, sort_keys=True)
+    observation = make_observation(historical, source_record_id=source.source_record_id)
+    observation.result_data["result_finality"] = explicit_non_final_result_evidence(
+        source_record_id=source.source_record_id,
+        raw_reference=source.raw_reference,
+        evidence_basis="provider_fixture_state",
+        evidence_fields=["fixture_state"],
+    )
+
+    strict = select(target, [(source, historical)], [(observation, historical)])
+    retrospective = select(
+        target,
+        [(source, historical)],
+        [(observation, historical)],
+        mode=PredictionMode.RETROSPECTIVE_RESEARCH,
+    )
+
+    assert observation.observation_status == "observed"
+    assert strict.selected_result_observations == ()
+    assert retrospective.selected_result_observations == ()
+    assert any(issue.code == "non_final_result_observation" for issue in strict.unresolved_issues)
+
+
+def test_legacy_observation_without_finality_is_unknown_not_retroactively_final():
+    target = make_match(event_time=TARGET_EVENT, status="scheduled")
+    historical = make_match()
+    source = make_source_record(historical, available_at=CUTOFF - timedelta(minutes=2))
+    observation = make_observation(historical, source_record_id=source.source_record_id)
+    observation.result_data.pop("result_finality")
+
+    strict = select(target, [(source, historical)], [(observation, historical)])
+    retrospective = select(
+        target,
+        [(source, historical)],
+        [(observation, historical)],
+        mode=PredictionMode.RETROSPECTIVE_RESEARCH,
+    )
+
+    assert strict.selected_result_observations == ()
+    assert any(item.reason == "result_finality_unknown" for item in strict.excluded_result_observations)
+    assert len(retrospective.selected_result_observations) == 1
+    assert retrospective.selected_result_observations[0].finality_status == "unknown"
+    assert any(issue.code == "retrospective_result_finality_unknown" for issue in retrospective.unresolved_issues)
+
+
+def test_missing_observation_time_evidence_is_strictly_excluded_and_retroactively_labeled():
+    target = make_match(event_time=TARGET_EVENT, status="scheduled")
+    historical = make_match()
+    source = make_source_record(historical, available_at=CUTOFF - timedelta(minutes=2))
+    observation = make_observation(historical, source_record_id=source.source_record_id)
+    observation.result_data.pop("observation_time_evidence")
+
+    strict = select(target, [(source, historical)], [(observation, historical)])
+    retrospective = select(
+        target,
+        [(source, historical)],
+        [(observation, historical)],
+        mode=PredictionMode.RETROSPECTIVE_RESEARCH,
+    )
+
+    assert strict.selected_result_observations == ()
+    assert any(item.reason == "observation_time_unverified" for item in strict.excluded_result_observations)
+    assert len(retrospective.selected_result_observations) == 1
+    assert retrospective.selected_result_observations[0].observation_time_status == "unknown"
+    assert any(issue.code == "retrospective_observation_time_unverified" for issue in retrospective.unresolved_issues)
+
+
+def test_linked_provider_full_time_fields_establish_final_result():
+    target = make_match(event_time=TARGET_EVENT, status="scheduled")
+    historical = make_match()
+    source = make_source_record(historical, available_at=CUTOFF - timedelta(minutes=2))
+    observation = make_observation(
+        historical,
+        source_record_id=source.source_record_id,
+        status="observed",
+        result_data={"home_goals": 1, "away_goals": 0},
+    )
+
+    result = select(target, [(source, historical)], [(observation, historical)])
+
+    assert result.selected_result_observations[0].observation_status == "observed"
+    assert result.selected_result_observations[0].finality_status == "final"
 
 
 def test_correction_after_cutoff_does_not_replace_prior_state():
@@ -684,7 +912,11 @@ def test_correction_after_cutoff_does_not_replace_prior_state():
     assert [row.result_observation_id for row in result.selected_result_observations] == [
         prior.result_observation_id
     ]
-    assert result.selected_result_observations[0].result_data == {"home_goals": 1, "away_goals": 0}
+    assert {
+        key: value
+        for key, value in result.selected_result_observations[0].result_data.items()
+        if key not in {"result_finality", "observation_time_evidence", "timestamp_claims"}
+    } == {"home_goals": 1, "away_goals": 0}
 
 
 def test_unavailable_correction_cannot_supersede_prior_result_at_cutoff():

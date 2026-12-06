@@ -1,5 +1,9 @@
+from pathlib import Path
+
 import pandas as pd
-from src.linking.match_linker import link_matches
+import pytest
+
+from src.linking.match_linker import cli, link_matches
 
 
 def make_row(source, source_id, league, season, home, away, dt):
@@ -77,3 +81,26 @@ def test_multi_source_scenarios(tmp_path):
 
     # scenario 8: matched (exact key across sources after canonicalization)
     assert (linked[linked['source_id'].isin(['r8a','r8b'])]['match_status'] == 'matched').all()
+
+
+@pytest.mark.parametrize("multiple_inputs", [False, True])
+def test_cli_accepts_single_and_multiple_input_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, multiple_inputs: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    rows = [
+        make_row('fdco', 'r1', 'league', '23/24', 'Man Utd', 'Arsenal', '2024-05-12T15:00:00Z'),
+        make_row('sofa', 's1', 'league', '23/24', 'Manchester United', 'Arsenal', '2024-05-12T15:00:00Z'),
+    ]
+    first = tmp_path / "first.csv"
+    second = tmp_path / "second.csv"
+    pd.DataFrame(rows[:1] if multiple_inputs else rows).to_csv(first, index=False)
+    pd.DataFrame(rows[1:]).to_csv(second, index=False)
+    output = tmp_path / "linked.parquet"
+
+    cli([first, second] if multiple_inputs else first, output)
+
+    linked = pd.read_parquet(output)
+    assert len(linked) == 2
+    assert (linked["match_status"] == "matched").all()
+    assert (tmp_path / "match_link_summary.txt").is_file()

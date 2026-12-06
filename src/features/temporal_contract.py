@@ -33,7 +33,7 @@ def validate_availability_basis(value: str | AvailabilityBasis) -> AvailabilityB
         raise ValueError(f"availability_basis must be one of: {choices}") from None
 
 
-def validate_timezone_aware_utc(value: datetime, field_name: str) -> datetime:
+def validate_timezone_aware_utc(value: object, field_name: str) -> datetime:
     """Require an aware instant and return its UTC representation."""
     if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(f"{field_name} must be a timezone-aware datetime")
@@ -74,7 +74,7 @@ def validate_historical_event_ordering(
     return historical_utc, target_utc
 
 
-def validate_sha256_hash(value: str | None, field_name: str = "sha256") -> str | None:
+def validate_sha256_hash(value: object, field_name: str = "sha256") -> str | None:
     """Validate a nullable lowercase SHA-256 hexadecimal digest."""
     if value is None:
         return None
@@ -169,7 +169,7 @@ def validate_availability_eligibility(
     return available_at
 
 
-def is_available(availability_time, prediction_cutoff) -> bool:
+def is_available(availability_time: Any, prediction_cutoff: Any) -> bool:
     """Return whether known availability is at or before the prediction cutoff."""
     if availability_time is None or prediction_cutoff is None:
         return False
@@ -182,14 +182,14 @@ def is_available(availability_time, prediction_cutoff) -> bool:
     return availability <= cutoff
 
 
-def availability_status(source_available_ts, prediction_cutoff) -> str:
+def availability_status(source_available_ts: Any, prediction_cutoff: Any) -> str:
     """Classify availability without treating missing timestamps as available."""
     if source_available_ts is None or pd.isna(source_available_ts):
         return "unknown_availability"
     return "available" if is_available(source_available_ts, prediction_cutoff) else "unavailable"
 
 
-def validate_prediction_cutoff(prediction_cutoff) -> pd.Timestamp:
+def validate_prediction_cutoff(prediction_cutoff: Any) -> pd.Timestamp:
     """Parse one explicit cutoff without silently changing its timezone."""
     if prediction_cutoff is None:
         raise ValueError("prediction_cutoff is required for explicit cutoff validation")

@@ -39,7 +39,7 @@ def download_csv(url: str, dest: Path) -> bool:
         with dest.open("wb") as f:
             f.write(r.content)
         return True
-    except Exception as e:
+    except Exception:
         LOG.exception("Failed to download %s", url)
         return False
 

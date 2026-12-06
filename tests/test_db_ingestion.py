@@ -1,9 +1,11 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
+from pathlib import Path
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import pytest
 
+from src.db import ingestion
 from src.db.ingestion import (
     persist_feature_set,
     persist_linked_records,
@@ -13,7 +15,10 @@ from src.db.ingestion import (
     persist_result_observation,
 )
 from src.db.models import FeatureSet, Match, ModelVersion, Prediction, ResultObservation, SourceRecord
+from src.db.result_finality import explicit_non_final_result_evidence
 from scripts.persist_linked_matches import load_linked_records, load_verified_event_times
+from src.normalization.team_aliases import team_identity_evidence
+from src.source_evidence import build_source_row_evidence
 
 
 class FakeSession:
@@ -81,6 +86,61 @@ def linked_pair(canonical_id):
         {**shared, "source": "fdco", "source_id": "fdco:1"},
         {**shared, "source": "openfootball", "source_id": "openfootball:1"},
     ]
+
+
+def finality_source_record(match_id, *, event_time, available_at, full_time=(2, 1), fixture_status=None):
+    source_record_id = uuid4()
+    source_id = f"finality:{source_record_id}"
+    raw_row = {
+        "Date": event_time.date().isoformat(),
+        "Time": event_time.strftime("%H:%M"),
+        "HomeTeam": "Arsenal",
+        "AwayTeam": "Chelsea",
+        "FTHG": str(full_time[0]) if full_time[0] is not None else "",
+        "FTAG": str(full_time[1]) if full_time[1] is not None else "",
+    }
+    if fixture_status is not None:
+        raw_row["fixture_status"] = fixture_status
+    snapshot_id = f"snapshot:{source_record_id}"
+    snapshot_sha = "c" * 64
+    evidence = build_source_row_evidence(
+        source="football-data.co.uk",
+        legacy_source_id=source_id,
+        snapshot_id=snapshot_id,
+        snapshot_sha256=snapshot_sha,
+        source_repository=None,
+        source_file_path="season.csv",
+        filename="season.csv",
+        row_locator={"type": "test-row", "value": str(source_record_id)},
+        raw_row_content=raw_row,
+        availability={"status": "verified", "basis": "verified_access", "available_at": available_at.isoformat()},
+        logical_identity_unavailable_reason="fixture has no provider logical ID",
+        adapter_enrichment={
+            "team_identity": {
+                "home": team_identity_evidence("Arsenal"),
+                "away": team_identity_evidence("Chelsea"),
+            }
+        },
+    )
+    raw_reference = json.dumps({
+        "source_snapshot_id": snapshot_id,
+        "source_snapshot_sha256": snapshot_sha,
+        "source_row_evidence": evidence,
+    }, sort_keys=True)
+    source = SourceRecord(
+        source_record_id=source_record_id,
+        source="football-data.co.uk",
+        source_id=source_id,
+        source_revision=1,
+        match_id=match_id,
+        source_event_ts=event_time,
+        source_available_ts=available_at,
+        availability_basis="verified_access",
+        source_available_ref="access-proof",
+        ingest_ts=available_at + timedelta(days=1),
+        raw_reference=raw_reference,
+    )
+    return source
 
 
 def test_ingestion_requires_verified_timezone_aware_event_time():
@@ -265,7 +325,9 @@ def test_ingestion_persists_verified_match_and_source_provenance():
     assert len(observations) == 2
     assert all(observation.match_id == canonical_id for observation in observations)
     assert all(
-        observation.result_data == {"home_goals": 2, "away_goals": 1}
+        observation.result_data["home_goals"] == 2
+        and observation.result_data["away_goals"] == 1
+        and observation.result_data["result_finality"]["status"] == "unknown"
         for observation in observations
     )
     assert all(
@@ -484,6 +546,7 @@ def test_result_observation_resolution_appends_without_mutating_prior_record():
     result_observation_id = uuid4()
     source_record_id = uuid4()
     observed_at = datetime(2024, 5, 13, 12, 0, tzinfo=timezone.utc)
+    capture_started_at = datetime.now(timezone.utc)
     prior_observation = ResultObservation(
         result_observation_id=prior_observation_id,
         match_id=match_id,
@@ -533,9 +596,207 @@ def test_result_observation_resolution_appends_without_mutating_prior_record():
     assert resolved.observation_status == "resolved"
     assert resolved.supersedes_observation_id == prior_observation_id
     assert resolved.source_record_id == source_record_id
+    assert resolved.observed_at >= capture_started_at
+    assert resolved.resolved_at == resolved.observed_at
+    assert resolved.result_data["observation_time_evidence"]["basis"] == "application_capture_clock"
+    assert resolved.result_data["timestamp_claims"]["caller_reported_observed_at_status"] == "unverified"
     assert prior_observation.observation_status == "disputed"
     assert prior_observation.result_data == {"home_goals": 1, "away_goals": 0}
     assert session.flushed
+
+
+def test_result_observation_finality_is_derived_from_linked_full_time_row():
+    session = FakeSession()
+    match_id = uuid4()
+    event_time = datetime(2024, 5, 12, 15, 0, tzinfo=timezone.utc)
+    available_at = event_time + timedelta(minutes=5)
+    source = finality_source_record(
+        match_id,
+        event_time=event_time,
+        available_at=available_at,
+        full_time=(2, 0),
+    )
+    session.lookup = {
+        (Match, match_id): Match(
+            match_id=match_id,
+            sport="football",
+            league="premier-league",
+            season="2324",
+            home_team="Arsenal",
+            away_team="Chelsea",
+            event_time=event_time,
+            status="completed",
+        ),
+        (SourceRecord, source.source_record_id): source,
+    }
+
+    observation = persist_result_observation(
+        session,
+        result_observation_id=uuid4(),
+        match_id=match_id,
+        source_record_id=source.source_record_id,
+        result_data={"home_goals": 2, "away_goals": 0},
+        observed_at=available_at + timedelta(minutes=1),
+        observation_status="observed",
+    )
+
+    finality = observation.result_data["result_finality"]
+    assert observation.observation_status == "observed"
+    assert finality["status"] == "final"
+    assert finality["evidence_basis"] == "fdco_full_time_goal_fields"
+    assert finality["source_record_id"] == str(source.source_record_id)
+
+
+def test_result_observation_explicit_non_final_evidence_is_preserved():
+    session = FakeSession()
+    match_id = uuid4()
+    event_time = datetime(2024, 5, 12, 15, 0, tzinfo=timezone.utc)
+    available_at = event_time + timedelta(minutes=5)
+    source = finality_source_record(
+        match_id,
+        event_time=event_time,
+        available_at=available_at,
+        full_time=(None, None),
+        fixture_status="in_progress",
+    )
+    session.lookup = {
+        (Match, match_id): Match(
+            match_id=match_id,
+            sport="football",
+            league="premier-league",
+            season="2324",
+            home_team="Arsenal",
+            away_team="Chelsea",
+            event_time=event_time,
+            status="scheduled",
+        ),
+        (SourceRecord, source.source_record_id): source,
+    }
+    non_final = explicit_non_final_result_evidence(
+        source_record_id=source.source_record_id,
+        raw_reference=source.raw_reference,
+        evidence_basis="provider_fixture_status",
+        evidence_fields=["fixture_status"],
+    )
+
+    observation = persist_result_observation(
+        session,
+        result_observation_id=uuid4(),
+        match_id=match_id,
+        source_record_id=source.source_record_id,
+        result_data={"home_goals": 1, "away_goals": 0},
+        observed_at=available_at + timedelta(minutes=1),
+        observation_status="observed",
+        result_finality=non_final,
+    )
+
+    assert observation.observation_status == "observed"
+    assert observation.result_data["result_finality"]["status"] == "non_final"
+    assert observation.result_data["result_finality"]["evidence_values"] == {"fixture_status": "in_progress"}
+
+
+@pytest.mark.parametrize("fields", [None, "fixture_status", ("fixture_status",), [None], []])
+def test_non_final_evidence_requires_a_list_of_field_names(fields: object) -> None:
+    event_time = datetime(2024, 5, 12, 15, 0, tzinfo=timezone.utc)
+    source = finality_source_record(
+        uuid4(),
+        event_time=event_time,
+        available_at=event_time + timedelta(minutes=5),
+        fixture_status="in_progress",
+    )
+    with pytest.raises(ValueError, match="requires evidence_fields"):
+        explicit_non_final_result_evidence(
+            source_record_id=source.source_record_id,
+            raw_reference=source.raw_reference,
+            evidence_basis="provider_fixture_status",
+            evidence_fields=fields,
+        )
+
+
+def test_result_observation_without_finality_proof_is_explicitly_unknown():
+    session = FakeSession()
+    match_id = uuid4()
+    event_time = datetime(2024, 5, 12, 15, 0, tzinfo=timezone.utc)
+    source = SourceRecord(
+        source_record_id=uuid4(),
+        source="legacy-provider",
+        source_id="legacy:1",
+        source_revision=1,
+        match_id=match_id,
+        source_event_ts=event_time,
+        ingest_ts=event_time + timedelta(hours=1),
+    )
+    session.lookup = {
+        (Match, match_id): Match(
+            match_id=match_id,
+            sport="football",
+            league="premier-league",
+            season="2324",
+            home_team="Arsenal",
+            away_team="Chelsea",
+            event_time=event_time,
+            status="completed",
+        ),
+        (SourceRecord, source.source_record_id): source,
+    }
+
+    observation = persist_result_observation(
+        session,
+        result_observation_id=uuid4(),
+        match_id=match_id,
+        source_record_id=source.source_record_id,
+        result_data={"home_goals": 2, "away_goals": 0},
+        observed_at=event_time + timedelta(minutes=10),
+        observation_status="observed",
+    )
+
+    assert observation.result_data["result_finality"]["status"] == "unknown"
+    assert observation.result_data["result_finality"]["reason"] == "versioned_source_row_evidence_missing"
+
+
+@pytest.mark.parametrize(
+    ("observed_at", "expected_error"),
+    [
+        (datetime(2024, 5, 12, 14, 59, tzinfo=timezone.utc), "observed_at cannot precede source_event_ts"),
+        (datetime(2024, 5, 12, 15, 4, tzinfo=timezone.utc), "observed_at cannot precede source_available_ts"),
+    ],
+)
+def test_result_observation_rejects_backdated_source_timestamps(observed_at, expected_error):
+    session = FakeSession()
+    match_id = uuid4()
+    event_time = datetime(2024, 5, 12, 15, 0, tzinfo=timezone.utc)
+    source = finality_source_record(
+        match_id,
+        event_time=event_time,
+        available_at=event_time + timedelta(minutes=5),
+        full_time=(2, 0),
+    )
+    session.lookup = {
+        (Match, match_id): Match(
+            match_id=match_id,
+            sport="football",
+            league="premier-league",
+            season="2324",
+            home_team="Arsenal",
+            away_team="Chelsea",
+            event_time=event_time,
+            status="completed",
+        ),
+        (SourceRecord, source.source_record_id): source,
+    }
+
+    with pytest.raises(ValueError, match=expected_error):
+        persist_result_observation(
+            session,
+            result_observation_id=uuid4(),
+            match_id=match_id,
+            source_record_id=source.source_record_id,
+            result_data={"home_goals": 2, "away_goals": 0},
+            observed_at=observed_at,
+            observation_status="observed",
+        )
+    assert session.added == []
+    assert not session.flushed
 
 
 def test_result_observation_rejects_source_from_a_different_match_before_writing():
@@ -645,6 +906,7 @@ def test_event_time_csv_requires_an_explicit_timezone(tmp_path):
 
     result = load_verified_event_times(event_times_path)
 
+    assert type(result["match-1"]) is datetime
     assert result["match-1"].utcoffset().total_seconds() == 0
 
     event_times_path.write_text(
@@ -652,6 +914,22 @@ def test_event_time_csv_requires_an_explicit_timezone(tmp_path):
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="must include a timezone offset"):
+        load_verified_event_times(event_times_path)
+
+
+@pytest.mark.parametrize(
+    ("row", "error"),
+    [
+        (",2024-05-12T15:00:00+00:00", "non-empty canonical_match_id"),
+        ("match-1,", "must include a timezone offset"),
+    ],
+)
+def test_verified_event_times_reject_missing_fields(tmp_path: Path, row: str, error: str) -> None:
+    event_times_path = tmp_path / "event_times.csv"
+    event_times_path.write_text(
+        f"canonical_match_id,event_time\n{row}\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match=error):
         load_verified_event_times(event_times_path)
 
 
@@ -810,6 +1088,49 @@ def test_prediction_batch_validates_feature_and_model_contracts():
     assert sum(isinstance(item, ModelVersion) for item in session.added) == model_rows_before
 
 
+def test_prediction_batch_passes_training_market_to_model_registration(monkeypatch):
+    session = FakeSession()
+    match_id = uuid4()
+    session.lookup[(Match, match_id)] = Match(match_id=match_id, sport="football")
+    market_identity = "a" * 64
+    captured = {}
+    monkeypatch.setattr(ingestion, "persist_feature_set", lambda *args, **kwargs: object())
+
+    def capture_model(session, **kwargs):
+        captured.update(kwargs)
+        raise RuntimeError("stop after model registration")
+
+    monkeypatch.setattr(ingestion, "persist_model_version", capture_model)
+    cutoff = datetime(2024, 5, 12, 14, 0, tzinfo=timezone.utc)
+    with pytest.raises(RuntimeError, match="stop after model registration"):
+        persist_prediction_batch(
+            session,
+            match_id=match_id,
+            feature_set_id=uuid4(),
+            feature_version="v1",
+            feature_generation_version="gen-1",
+            source_data_reference={"source_record_ids": []},
+            schema_version="schema-1",
+            feature_payload={},
+            model_id=uuid4(),
+            model_version="v1",
+            model_type="xgboost",
+            training_run_id=uuid4(),
+            training_data_reference={"market_identity_sha256": market_identity},
+            artifact_reference="model.json",
+            configuration_reference={},
+            evaluation_status="unevaluated",
+            prediction_id=uuid4(),
+            prediction_cutoff=cutoff,
+            predicted_at=cutoff,
+            prediction="over_2_5",
+            probabilities={"over": 0.6},
+            confidence=0.6,
+            status="generated",
+        )
+    assert captured["market_identity_sha256"] == market_identity
+
+
 def test_direct_prediction_persistence_rejects_cross_match_feature_set():
     session = FakeSession()
     match_id = uuid4()
@@ -873,6 +1194,7 @@ def test_model_version_registration_reuses_identical_immutable_revision():
         artifact_reference="models/v1.json",
         configuration_reference={"objective": "binary:logistic"},
         evaluation_status="unevaluated",
+        market_identity_status="unknown",
     )
     session.lookup[(ModelVersion, (model_id, "v1"))] = model_version
 
@@ -989,6 +1311,7 @@ def test_prediction_identity_is_idempotent_but_immutable():
         training_data_reference={},
         artifact_reference="model.json",
         evaluation_status="unevaluated",
+        market_identity_status="unknown",
     )
     prediction = Prediction(
         prediction_id=prediction_id,
@@ -1003,6 +1326,7 @@ def test_prediction_identity_is_idempotent_but_immutable():
         probabilities={"over_2_5": 0.6, "under_2_5": 0.4},
         confidence=0.6,
         status="generated",
+        market_identity_status="unknown",
     )
     session.lookup.update({
         (FeatureSet, feature_set_id): feature_set,

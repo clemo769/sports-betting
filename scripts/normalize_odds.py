@@ -8,10 +8,13 @@ import logging
 from pathlib import Path
 import json
 import csv
-from datetime import datetime
+from datetime import datetime, timezone
+from typing import Any
+
+from src.source_evidence import is_evidence_dict, is_evidence_list
 
 
-def extract_from_snapshot(path: Path):
+def extract_from_snapshot(path: Path) -> list[dict[str, Any]]:
     try:
         with path.open("r", encoding="utf-8") as f:
             data = json.load(f)
@@ -19,17 +22,17 @@ def extract_from_snapshot(path: Path):
         logging.exception("Failed to read %s", path)
         return []
 
-    rows = []
-    timestamp = datetime.utcfromtimestamp(path.stat().st_mtime).isoformat()
-    url = data.get("url") if isinstance(data, dict) else None
-    odds = data.get("odds") if isinstance(data, dict) else data
-    if not isinstance(odds, list):
+    rows: list[dict[str, Any]] = []
+    timestamp = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).replace(tzinfo=None).isoformat()
+    url = data.get("url") if is_evidence_dict(data) else None
+    odds = data.get("odds") if is_evidence_dict(data) else data
+    if not is_evidence_list(odds):
         return []
     for o in odds:
         # o may be dict with keys bookie/selection/price or raw_cols
-        bookie = o.get("bookie") if isinstance(o, dict) else None
-        selection = o.get("selection") if isinstance(o, dict) else None
-        price = o.get("price") if isinstance(o, dict) else None
+        bookie = o.get("bookie") if is_evidence_dict(o) else None
+        selection = o.get("selection") if is_evidence_dict(o) else None
+        price = o.get("price") if is_evidence_dict(o) else None
         rows.append({
             "timestamp": timestamp,
             "source_file": str(path),
@@ -41,9 +44,9 @@ def extract_from_snapshot(path: Path):
     return rows
 
 
-def normalize(folder: Path, out_csv: Path):
+def normalize(folder: Path, out_csv: Path) -> None:
     files = list(folder.glob("**/*.json"))
-    all_rows = []
+    all_rows: list[dict[str, Any]] = []
     for f in files:
         rs = extract_from_snapshot(f)
         all_rows.extend(rs)
@@ -57,7 +60,7 @@ def normalize(folder: Path, out_csv: Path):
     logging.info("Wrote %d odds rows to %s", len(all_rows), out_csv)
 
 
-def main():
+def main() -> None:
     logging.basicConfig(level=logging.INFO)
     p = argparse.ArgumentParser()
     p.add_argument("--folder", default="data/odds")

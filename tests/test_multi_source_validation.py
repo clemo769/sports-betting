@@ -1,10 +1,18 @@
+from pathlib import Path
+
 import pandas as pd
 import pytest
 
 from scripts.validate_multi_source import compare_stable, run_validation
 
 
-def row(source, source_id, home="Alpha", away="Beta", date="2024-01-01"):
+def row(
+    source: str,
+    source_id: str,
+    home: str = "Alpha",
+    away: str = "Beta",
+    date: str = "2024-01-01",
+) -> dict[str, str]:
     return {
         "source": source,
         "source_id": source_id,
@@ -21,7 +29,7 @@ def test_same_inputs_have_identical_stable_linking_results():
     assert compare_stable(run_validation_results(frame), run_validation_results(frame)).empty
 
 
-def run_validation_results(frame):
+def run_validation_results(frame: pd.DataFrame) -> pd.DataFrame:
     from src.linking.match_linker import link_matches
 
     return link_matches(frame)
@@ -44,7 +52,9 @@ def test_genuine_stable_difference_is_reported():
     assert len(differences) == 1
 
 
-def test_fdco_and_openfootball_records_use_real_validation_path(tmp_path, monkeypatch):
+def test_fdco_and_openfootball_records_use_real_validation_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     monkeypatch.chdir(tmp_path)
     fdco_path = tmp_path / "fdco.csv"
     openfootball_path = tmp_path / "openfootball.csv"
@@ -63,7 +73,7 @@ def test_fdco_and_openfootball_records_use_real_validation_path(tmp_path, monkey
     assert "duplicate_canonical_id_count" not in summary
 
 
-def test_validation_rejects_missing_required_columns(tmp_path):
+def test_validation_rejects_missing_required_columns(tmp_path: Path):
     path = tmp_path / "bad.csv"
     pd.DataFrame([{"source": "football-data.co.uk"}]).to_csv(path, index=False)
     with pytest.raises(ValueError, match="missing required columns"):

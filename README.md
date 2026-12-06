@@ -28,13 +28,22 @@ Data will be written under `data/` as raw JSON and odds timeseries.
 
 The API documentation is available at `http://127.0.0.1:8000/docs`. Routes expose health, matches, predictions, and model versions. Prediction and model results are empty until corresponding records are persisted; evaluation and write endpoints are not implemented.
 
-Register a trained XGBoost model version by opting in and supplying its stable model-family ID and explicit version labels. `DATABASE_URL` may be supplied in the environment or `.env` file:
+Build an evidence-aware training dataset from database-backed as-of selections. The feature cutoff file is a JSON object mapping target match UUIDs to timezone-aware prediction cutoffs; the label cutoff is a separate, explicit time at which final target results are selected:
 
 ```powershell
-.\.venv\Scripts\python.exe -m src.models.train_baseline --register-model --model-id <model-family-uuid> --model-version <model-version> --feature-version <feature-version>
+.\.venv\Scripts\python.exe -m src.features.feature_builder --prediction-mode STRICT_PRE_MATCH --prediction-cutoffs data\processed\prediction_cutoffs.json --label-cutoff 2026-11-09T23:59:59Z --league <league> --season <season> --feature-version <feature-version> --schema-version <schema-version> --feature-generation-version <build-id> --out data\processed\training_dataset.parquet
 ```
 
-Each registered run receives a new training-run UUID. Its status remains `unevaluated`; model registration does not create an evaluation record.
+Train and optionally register only from that evidence-aware artifact. `DATABASE_URL` may be supplied in the environment or `.env` file. Each registered run receives a new training-run UUID; its status remains `unevaluated`.
+The model-lineage schema must already be at Alembic head `0007_model_lineage`; training does not apply migrations.
+
+```powershell
+.\.venv\Scripts\python.exe -m src.models.train_baseline --training-data data\processed\training_dataset.parquet --register-model --model-id <model-family-uuid> --model-version <model-version> --feature-version <feature-version>
+```
+
+The run records a structured configuration, code/runtime identity, split boundaries, dataset hash and test-only metrics. Dataset copies are content-addressed under `models/datasets/`; run reports are under `models/runs/`; registered model artifacts are version-specific under `models/artifacts/` and are never replaced with different bytes. Prediction loading verifies the stored artifact and configuration hashes. Evaluation history and the active-model selector are separate records; a passing evaluation does not activate a version automatically.
+
+Use `--random-seed` to select and record a reproducible seed. The legacy CSV/Parquet join is available only with `--legacy-exploratory`; it writes separately named artifacts, is marked `LEGACY_EXPLORATORY_NOT_EVIDENCE_SAFE`, and cannot be registered as a model.
 
 Generate and persist predictions from a feature parquet file using a JSON manifest keyed by the exact canonical `match_id` values. Each entry must provide an explicit timezone-aware cutoff, feature-generation/schema versions, a source snapshot ID, and the contributing persisted source-record UUIDs. Every referenced source record must have known availability no later than the cutoff.
 

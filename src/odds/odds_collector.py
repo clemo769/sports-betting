@@ -16,7 +16,7 @@ LOG = logging.getLogger("odds_collector")
 
 
 class OddsCollector:
-    def __init__(self, rate_limit_sec: float = 1.0, user_agent: str = None):
+    def __init__(self, rate_limit_sec: float = 1.0, user_agent: str | None = None):
         self.session = requests.Session()
         ua = user_agent or "Mozilla/5.0 (compatible; SportsOddsBot/0.1)"
         self.session.headers.update({"User-Agent": ua})
@@ -42,13 +42,13 @@ class OddsCollector:
             LOG.exception("Odds GET failed: %s", url)
             return None
 
-    def parse_odds_from_html(self, html: str) -> list:
+    def parse_odds_from_html(self, html: str) -> list[dict[str, list[str]]]:
         """Parse odds snapshot from provider HTML. Return list of dicts.
 
         Example output: [{"bookie": "BookieName", "market": "1X2", "selection": "1", "price": 1.95}]
         """
         soup = BeautifulSoup(html, "lxml")
-        odds = []
+        odds: list[dict[str, list[str]]] = []
         # Placeholder: implement provider-specific parsing
         # Example: find tables with class 'odds' and extract rows
         for table in soup.select("table"):

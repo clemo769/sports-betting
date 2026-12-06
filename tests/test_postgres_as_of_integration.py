@@ -4,8 +4,10 @@ These tests require TEST_DATABASE_URL to point only at sports_predictions_test.
 Each test uses unique UUIDs and removes only rows it inserted.
 """
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
+from pathlib import Path
 from uuid import uuid4
 
 import pandas as pd
@@ -15,17 +17,44 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from src.db.as_of import AsOfSelectionRepository, AsOfSelectionService
-from src.db.models import Match, ModelVersion, Prediction, FeatureSet, ResultObservation, SourceRecord
+from src.db.ingestion import (
+    activate_model_version,
+    persist_model_evaluation,
+    persist_model_version,
+    persist_prediction_batch,
+    persist_training_run,
+    persist_training_run,
+)
+from src.db.models import (
+    ActiveModel,
+    FeatureSet,
+    Match,
+    ModelEvaluation,
+    ModelVersion,
+    Prediction,
+    ResultObservation,
+    SourceRecord,
+    TrainingRun,
+)
+from src.db.result_finality import capture_observation_time, derive_provider_result_finality
 from src.db.session import create_test_session_factory
 from src.api.schemas import SourceRecordResponse
 from src.features.feature_builder import build_as_of_features_from_database
+from src.features.training_data import (
+    build_as_of_training_dataset_from_database,
+    validate_training_dataset,
+)
+from src.models.training_configuration import (
+    TRAINING_CONFIGURATION_VERSION,
+    TrainingConfiguration,
+)
 from src.normalization.team_aliases import team_identity_evidence
 from src.source_evidence import build_source_row_evidence
 from src.temporal import PredictionMode
 
 
 TEST_DATABASE_NAME = "sports_predictions_test"
-EXPECTED_MIGRATION_HEAD = "0006_temporal_contract"
+EXPECTED_MIGRATION_HEAD = "0008_sport_market_identity"
 
 
 def _assert_test_database(session: Session) -> None:
@@ -34,6 +63,79 @@ def _assert_test_database(session: Session) -> None:
         raise AssertionError(
             f"Refusing PostgreSQL test operation on unexpected database {database_name!r}"
         )
+
+
+def _training_lineage_values(
+    *,
+    training_run_id,
+    dataset_path: Path,
+    artifact_path: Path,
+    feature_version: str,
+    schema_version: str,
+    feature_generation_version: str,
+):
+    dataset_sha256 = hashlib.sha256(dataset_path.read_bytes()).hexdigest()
+    artifact_content_hash = hashlib.sha256(artifact_path.read_bytes()).hexdigest()
+    dataset_uri = f"local://integration/datasets/{dataset_sha256}.parquet"
+    artifact_uri = f"local://integration/models/{artifact_content_hash}.json"
+    code_revision = {"git_commit": "integration-test", "source_files_sha256": "a" * 64}
+    runtime_versions = {"python": "3.13", "xgboost": "3.4.1"}
+    configuration = TrainingConfiguration(
+        configuration_version=TRAINING_CONFIGURATION_VERSION,
+        algorithm="xgboost.xgb.train",
+        model_type="xgboost",
+        hyperparameters={"seed": 13, "nthread": 1},
+        random_seed=13,
+        feature_names=("home_elo", "away_elo", "home_form_last3", "away_form_last3"),
+        target_definition={"market": "O/U_2.5", "rule": "total_goals > 2"},
+        preprocessing={"missing_value_strategy": "replace with zero"},
+        split_policy={
+            "method": "chronological",
+            "early_stopping_dataset": "validation",
+            "final_metrics_dataset": "test_only",
+        },
+        dataset_reference={
+            "dataset_uri": dataset_uri,
+            "dataset_sha256": dataset_sha256,
+            "training_run_id": str(training_run_id),
+        },
+        feature_contracts={
+            "feature_versions": [feature_version],
+            "schema_versions": [schema_version],
+            "feature_generation_versions": [feature_generation_version],
+        },
+        code_revision=code_revision,
+        runtime_versions=runtime_versions,
+        training_timestamp="2026-11-09T12:00:00+00:00",
+    ).to_dict()
+    configuration_reference = {
+        "configuration": configuration,
+        "configuration_sha256": hashlib.sha256(
+            json.dumps(configuration, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest(),
+    }
+    training_data_reference = {
+        "training_contract_version": "asof-training-v1",
+        "dataset_uri": dataset_uri,
+        "dataset_sha256": dataset_sha256,
+        "training_configuration_sha256": configuration_reference["configuration_sha256"],
+        "code_revision": code_revision,
+        "runtime_versions": runtime_versions,
+        "example_count": 1,
+        "prediction_mode": "STRICT_PRE_MATCH",
+        "label_market": "O/U_2.5",
+        "feature_versions": [feature_version],
+        "schema_versions": [schema_version],
+        "feature_generation_versions": [feature_generation_version],
+    }
+    return {
+        "dataset_sha256": dataset_sha256,
+        "dataset_uri": dataset_uri,
+        "artifact_content_hash": artifact_content_hash,
+        "artifact_uri": artifact_uri,
+        "training_data_reference": training_data_reference,
+        "configuration_reference": configuration_reference,
+    }
 
 
 def _make_match(
@@ -169,10 +271,16 @@ def postgres_test_engine():
 
 def _seed_rows(engine, matches, sources, observations):
     matches_by_id = {match.match_id: match for match in matches}
+    observations_by_source = {
+        observation.source_record_id: observation
+        for observation in observations
+        if observation.source_record_id is not None
+    }
     for source in sources:
         match = matches_by_id.get(source.match_id)
         if match is None:
             continue
+        source.source = "football-data.co.uk"
         try:
             reference = json.loads(source.raw_reference) if isinstance(source.raw_reference, str) else dict(source.raw_reference or {})
         except (TypeError, ValueError):
@@ -182,10 +290,14 @@ def _seed_rows(engine, matches, sources, observations):
         source_event_time = source.source_event_ts or match.event_time
         source.source_event_ts = source_event_time
         raw_row = {
-            "date": source_event_time.date().isoformat(),
-            "time": source_event_time.strftime("%H:%M"),
-            "home_team": match.home_team,
-            "away_team": match.away_team,
+            "Date": source_event_time.date().isoformat(),
+            "Time": source_event_time.strftime("%H:%M"),
+            "HomeTeam": match.home_team,
+            "AwayTeam": match.away_team,
+            "FTHG": str(observations_by_source[source.source_record_id].result_data["home_goals"])
+            if source.source_record_id in observations_by_source else None,
+            "FTAG": str(observations_by_source[source.source_record_id].result_data["away_goals"])
+            if source.source_record_id in observations_by_source else None,
         }
         evidence = build_source_row_evidence(
             source=source.source,
@@ -213,13 +325,28 @@ def _seed_rows(engine, matches, sources, observations):
         reference.update({
             "source_snapshot_id": snapshot_id,
             "source_snapshot_sha256": snapshot_sha256,
-            "source_event_date_raw": raw_row["date"],
-            "source_event_time_raw": raw_row["time"],
+            "source_event_date_raw": raw_row["Date"],
+            "source_event_time_raw": raw_row["Time"],
             "venue_timezone": "UTC",
             "timezone_resolution_basis": "integration fixture explicit UTC",
             "source_row_evidence": evidence,
         })
         source.raw_reference = json.dumps(reference, sort_keys=True)
+
+    sources_by_id = {source.source_record_id: source for source in sources}
+    for observation in observations:
+        source = sources_by_id.get(observation.source_record_id)
+        if source is None:
+            continue
+        result_data = dict(observation.result_data)
+        result_data["observation_time_evidence"] = capture_observation_time(observation.observed_at)
+        result_data["result_finality"] = derive_provider_result_finality(
+            source=source.source,
+            source_record_id=source.source_record_id,
+            raw_reference=source.raw_reference,
+            result_data=result_data,
+        )
+        observation.result_data = result_data
 
     with Session(engine) as session:
         with session.begin():
@@ -233,10 +360,44 @@ def _seed_rows(engine, matches, sources, observations):
                 session.flush()
 
 
-def _cleanup_rows(engine, match_ids, source_ids, observation_ids):
+def _cleanup_rows(
+    engine,
+    match_ids,
+    source_ids,
+    observation_ids,
+    feature_set_ids=(),
+    prediction_ids=(),
+    model_ids=(),
+    training_run_ids=(),
+):
     with Session(engine) as session:
         with session.begin():
             _assert_test_database(session)
+            if prediction_ids:
+                session.execute(delete(Prediction).where(
+                    Prediction.prediction_id.in_(prediction_ids)
+                ))
+            if feature_set_ids:
+                session.execute(delete(FeatureSet).where(
+                    FeatureSet.feature_set_id.in_(feature_set_ids)
+                ))
+            if model_ids:
+                session.execute(delete(ActiveModel).where(ActiveModel.model_id.in_([
+                    model_id for model_id, _ in model_ids
+                ])))
+                session.execute(delete(ModelEvaluation).where(ModelEvaluation.model_id.in_([
+                    model_id for model_id, _ in model_ids
+                ])))
+            if model_ids:
+                for model_id, model_version in model_ids:
+                    session.execute(delete(ModelVersion).where(
+                        ModelVersion.model_id == model_id,
+                        ModelVersion.model_version == model_version,
+                    ))
+            if training_run_ids:
+                session.execute(delete(TrainingRun).where(
+                    TrainingRun.training_run_id.in_(training_run_ids)
+                ))
             if observation_ids:
                 session.execute(delete(ResultObservation).where(
                     ResultObservation.result_observation_id.in_(observation_ids)
@@ -527,7 +688,7 @@ def test_postgres_snapshot_identity_is_distinct_from_legacy_source_id(postgres_t
         _cleanup_rows(postgres_test_engine, match_ids, source_ids, observation_ids)
 
 
-def test_postgres_feature_builder_uses_database_asof_history(postgres_test_engine, tmp_path):
+def test_postgres_feature_builder_uses_database_asof_history(postgres_test_engine, tmp_path, monkeypatch):
     run_id = uuid4().hex
     target_id = uuid4()
     target_time = datetime(2025, 12, 1, 12, 0, tzinfo=timezone.utc)
@@ -570,6 +731,18 @@ def test_postgres_feature_builder_uses_database_asof_history(postgres_test_engin
         source_available_ref=f"target-access:{run_id}",
     )
     sources.append(target_source)
+    target_label_source_id = uuid4()
+    target_label_source = _make_source(
+        target_label_source_id,
+        target_id,
+        source="target-result",
+        source_id=f"target-result:{run_id}",
+        available_at=target_time + timedelta(hours=1),
+        basis="verified_access",
+        ingest_at=ingested_at,
+        source_available_ref=f"target-result-access:{run_id}",
+    )
+    sources.append(target_label_source)
     for index, (match, score) in enumerate(zip(historical_matches, [(3, 0), (0, 1), (1, 1)])):
         source_record_id = uuid4()
         snapshot_id = f"snapshot:{run_id}:{index}"
@@ -595,10 +768,24 @@ def test_postgres_feature_builder_uses_database_asof_history(postgres_test_engin
             home_goals=score[0],
             away_goals=score[1],
         ))
+    target_label_observation = _make_observation(
+        uuid4(),
+        target_id,
+        source_record_id=target_label_source_id,
+        observed_at=target_time + timedelta(hours=1, minutes=5),
+        home_goals=2,
+        away_goals=1,
+    )
+    target_label_observation_id = target_label_observation.result_observation_id
+    observations.append(target_label_observation)
 
     match_ids = [target_id, *(match.match_id for match in historical_matches)]
     source_ids = [source.source_record_id for source in sources]
     observation_ids = [observation.result_observation_id for observation in observations]
+    feature_set_id, prediction_id = uuid4(), uuid4()
+    retrospective_feature_set_id, retrospective_prediction_id = uuid4(), uuid4()
+    model_id, model_version = uuid4(), "integration-v1"
+    training_run_id = uuid4()
     _seed_rows(postgres_test_engine, [target, *historical_matches], sources, observations)
     try:
         first = build_as_of_features_from_database(
@@ -623,6 +810,28 @@ def test_postgres_feature_builder_uses_database_asof_history(postgres_test_engin
             league=target_league,
             season="test",
         )
+        retrospective = build_as_of_features_from_database(
+            tmp_path / "features-retrospective.parquet",
+            prediction_cutoffs={str(target_id): cutoff},
+            prediction_mode="RETROSPECTIVE_RESEARCH",
+            feature_version="elo-form-v1",
+            schema_version="feature-schema-v1",
+            feature_generation_version="integration-test",
+            database_url=os.environ["TEST_DATABASE_URL"],
+            league=target_league,
+            season="test",
+        )
+        training_dataset = build_as_of_training_dataset_from_database(
+            tmp_path / "training-dataset.parquet",
+            prediction_cutoffs={str(target_id): cutoff},
+            label_cutoff=target_time + timedelta(hours=4),
+            feature_version="elo-form-v1",
+            schema_version="feature-schema-v1",
+            feature_generation_version="integration-test",
+            database_url=os.environ["TEST_DATABASE_URL"],
+            league=target_league,
+            season="test",
+        )
 
         assert len(first) == 1
         row = first.iloc[0]
@@ -631,12 +840,143 @@ def test_postgres_feature_builder_uses_database_asof_history(postgres_test_engin
         assert row["prediction_cutoff"] == cutoff.isoformat()
         assert row["home_elo"] != 1500.0
         assert row["home_form_last3"] == pytest.approx(7 / 3)
-        assert len(json.loads(row["source_record_ids_json"])) == 3
+        assert len(json.loads(row["source_record_ids_json"])) == len(historical_matches)
         assert len(json.loads(row["result_observation_ids_json"])) == 3
         assert first.to_dict(orient="records") == second.to_dict(orient="records")
+        assert retrospective.iloc[0]["prediction_mode"] == "RETROSPECTIVE_RESEARCH"
+        assert json.loads(retrospective.iloc[0]["source_data_reference_json"])["prediction_mode"] == (
+            "RETROSPECTIVE_RESEARCH"
+        )
+        validated_training = validate_training_dataset(training_dataset)
+        assert len(validated_training) == 1
+        training_row = validated_training.iloc[0]
+        assert training_row["label_value"] == 1
+        assert training_row["prediction_cutoff"] == cutoff.isoformat()
+        assert training_row["label_cutoff"] == (target_time + timedelta(hours=4)).isoformat()
+        label_evidence = json.loads(training_row["label_evidence_json"])
+        assert label_evidence["result_observations"][0]["result_observation_id"] == str(
+            target_label_observation_id
+        )
+        assert str(target_label_source_id) not in json.loads(
+            training_row["source_record_ids_json"]
+        )
         assert pd.read_parquet(tmp_path / "features-a.parquet").loc[0, "match_id"] == str(target_id)
+
+        strict_row = first.iloc[0]
+        retrospective_row = retrospective.iloc[0]
+        artifact_path = tmp_path / "integration-model.json"
+        artifact_path.write_bytes(b"integration-test-model")
+        lineage = _training_lineage_values(
+            training_run_id=training_run_id,
+            dataset_path=tmp_path / "training-dataset.parquet",
+            artifact_path=artifact_path,
+            feature_version="elo-form-v1",
+            schema_version="feature-schema-v1",
+            feature_generation_version="integration-test",
+        )
+        uri_to_path = {
+            lineage["dataset_uri"]: tmp_path / "training-dataset.parquet",
+            lineage["artifact_uri"]: artifact_path,
+        }
+        monkeypatch.setattr(
+            "src.db.ingestion.resolve_local_artifact_uri",
+            lambda uri: uri_to_path[uri],
+        )
+        training_data_reference = lineage["training_data_reference"]
+        configuration_reference = lineage["configuration_reference"]
+        artifact_content_hash = lineage["artifact_content_hash"]
+
+        def persistence_args(row, feature_set_id, prediction_id, mode):
+            return {
+                "match_id": target_id,
+                "feature_set_id": feature_set_id,
+                "feature_version": "elo-form-v1",
+                "feature_generation_version": "integration-test",
+                "source_data_reference": json.loads(row["source_data_reference_json"]),
+                "schema_version": "feature-schema-v1",
+                "feature_payload": {
+                    name: None if pd.isna(row[name]) else float(row[name])
+                    for name in ("home_elo", "away_elo", "home_form_last3", "away_form_last3")
+                },
+                "model_id": model_id,
+                "model_version": model_version,
+                "model_type": "xgboost",
+                "training_run_id": training_run_id,
+                "training_data_reference": training_data_reference,
+                "artifact_reference": lineage["artifact_uri"],
+                "configuration_reference": configuration_reference,
+                "artifact_content_hash": artifact_content_hash,
+                "feature_schema_version": "feature-schema-v1",
+                "evaluation_status": "unevaluated",
+                "prediction_id": prediction_id,
+                "prediction_cutoff": cutoff,
+                "predicted_at": cutoff + timedelta(minutes=5),
+                "prediction": "over_2_5",
+                "probabilities": {"over": 0.61, "under": 0.39},
+                "confidence": 0.61,
+                "status": "generated",
+                "prediction_mode": mode,
+                "scheduled_event_time_at_cutoff": datetime.fromisoformat(row["scheduled_event_time"]),
+            }
+
+        with Session(postgres_test_engine) as session:
+            with session.begin():
+                _assert_test_database(session)
+                now = datetime.now(timezone.utc)
+                persist_training_run(
+                    session,
+                    training_run_id=training_run_id,
+                    training_data_reference=training_data_reference,
+                    configuration_reference=configuration_reference,
+                    configuration_sha256=configuration_reference["configuration_sha256"],
+                    started_at=now - timedelta(minutes=5),
+                    finished_at=now - timedelta(minutes=1),
+                )
+                feature_set, _, prediction = persist_prediction_batch(
+                    session,
+                    **persistence_args(strict_row, feature_set_id, prediction_id, "STRICT_PRE_MATCH"),
+                )
+                retrospective_feature_set, _, retrospective_prediction = persist_prediction_batch(
+                    session,
+                    **persistence_args(
+                        retrospective_row,
+                        retrospective_feature_set_id,
+                        retrospective_prediction_id,
+                        "RETROSPECTIVE_RESEARCH",
+                    ),
+                )
+                source_data_reference = json.loads(strict_row["source_data_reference_json"])
+                assert feature_set.source_data_reference == source_data_reference
+                assert feature_set.prediction_mode == "STRICT_PRE_MATCH"
+                assert feature_set.scheduled_event_time_at_cutoff == target_time
+                assert prediction.prediction_mode == "STRICT_PRE_MATCH"
+                assert retrospective_feature_set.prediction_mode == "RETROSPECTIVE_RESEARCH"
+                assert retrospective_prediction.prediction_mode == "RETROSPECTIVE_RESEARCH"
+
+        with Session(postgres_test_engine) as session:
+            _assert_test_database(session)
+            persisted_feature_set = session.get(FeatureSet, feature_set_id)
+            persisted_prediction = session.get(Prediction, prediction_id)
+            persisted_retrospective_feature_set = session.get(FeatureSet, retrospective_feature_set_id)
+            persisted_retrospective_prediction = session.get(Prediction, retrospective_prediction_id)
+            assert persisted_feature_set.source_data_reference == source_data_reference
+            assert persisted_feature_set.prediction_mode == "STRICT_PRE_MATCH"
+            assert persisted_feature_set.scheduled_event_time_at_cutoff == target_time
+            assert persisted_prediction.prediction_mode == "STRICT_PRE_MATCH"
+            assert persisted_prediction.prediction_cutoff == cutoff
+            assert persisted_retrospective_feature_set.prediction_mode == "RETROSPECTIVE_RESEARCH"
+            assert persisted_retrospective_prediction.prediction_mode == "RETROSPECTIVE_RESEARCH"
     finally:
-        _cleanup_rows(postgres_test_engine, match_ids, source_ids, observation_ids)
+        _cleanup_rows(
+            postgres_test_engine,
+            match_ids,
+            source_ids,
+            observation_ids,
+            feature_set_ids=[feature_set_id, retrospective_feature_set_id],
+            prediction_ids=[prediction_id, retrospective_prediction_id],
+            model_ids=[(model_id, model_version)],
+            training_run_ids=[training_run_id],
+        )
 
 
 def test_postgres_enforces_same_match_supersession_fk(postgres_test_engine):
@@ -700,3 +1040,129 @@ def test_postgres_enforces_same_match_supersession_fk(postgres_test_engine):
         finally:
             if outer_transaction.is_active:
                 outer_transaction.rollback()
+
+
+def test_postgres_persists_model_evaluation_and_active_version_lineage(
+    postgres_test_engine, tmp_path, monkeypatch
+):
+    model_id, training_run_id = uuid4(), uuid4()
+    model_version = "lineage-test-v1"
+    evaluation_id = uuid4()
+    dataset_path = tmp_path / "training-dataset.parquet"
+    dataset_path.write_bytes(b"integration training dataset")
+    artifact_path = tmp_path / "model.json"
+    artifact_path.write_bytes(b"integration registered model")
+    evaluation_path = tmp_path / "evaluation-dataset.parquet"
+    evaluation_path.write_bytes(b"integration evaluation dataset")
+    lineage = _training_lineage_values(
+        training_run_id=training_run_id,
+        dataset_path=dataset_path,
+        artifact_path=artifact_path,
+        feature_version="elo-form-v1",
+        schema_version="feature-schema-v1",
+        feature_generation_version="integration-test",
+    )
+    dataset_sha256 = lineage["dataset_sha256"]
+    artifact_sha256 = lineage["artifact_content_hash"]
+    evaluation_sha256 = hashlib.sha256(evaluation_path.read_bytes()).hexdigest()
+    uri_to_path = {
+        lineage["dataset_uri"]: dataset_path,
+        lineage["artifact_uri"]: artifact_path,
+    }
+    monkeypatch.setattr(
+        "src.db.ingestion.resolve_local_artifact_uri",
+        lambda uri: uri_to_path[uri],
+    )
+    training_data_reference = lineage["training_data_reference"]
+    configuration_reference = lineage["configuration_reference"]
+    evaluation_data_reference = {
+        "dataset_sha256": evaluation_sha256,
+        "training_dataset_sha256": dataset_sha256,
+        "match_ids": [str(uuid4())],
+    }
+    now = datetime.now(timezone.utc)
+    try:
+        with Session(postgres_test_engine) as session:
+            with session.begin():
+                _assert_test_database(session)
+                persist_training_run(
+                    session,
+                    training_run_id=training_run_id,
+                    training_data_reference=training_data_reference,
+                    configuration_reference=configuration_reference,
+                    configuration_sha256=configuration_reference["configuration_sha256"],
+                    started_at=now - timedelta(minutes=10),
+                    finished_at=now - timedelta(minutes=5),
+                )
+                model = persist_model_version(
+                    session,
+                    model_id=model_id,
+                    model_version=model_version,
+                    model_type="xgboost",
+                    feature_version="elo-form-v1",
+                    training_run_id=training_run_id,
+                    training_data_reference=training_data_reference,
+                    artifact_reference=lineage["artifact_uri"],
+                    configuration_reference=configuration_reference,
+                    artifact_content_hash=artifact_sha256,
+                    feature_schema_version="feature-schema-v1",
+                )
+                evaluation = persist_model_evaluation(
+                    session,
+                    evaluation_id=evaluation_id,
+                    model_id=model_id,
+                    model_version=model_version,
+                    training_run_id=training_run_id,
+                    artifact_content_hash=artifact_sha256,
+                    training_dataset_sha256=dataset_sha256,
+                    evaluation_dataset_sha256=evaluation_sha256,
+                    evaluation_data_reference=evaluation_data_reference,
+                    evaluation_period_start=now - timedelta(days=30),
+                    evaluation_period_end=now - timedelta(days=1),
+                    split_policy={
+                        "method": "chronological",
+                        "final_holdout_only": True,
+                        "early_stopping_dataset": "validation",
+                        "final_metrics_dataset": "test_only",
+                    },
+                    metrics={"log_loss": 0.42, "brier_score": 0.14},
+                    evaluation_configuration={"seed": 21, "final_holdout_only": True},
+                    feature_contracts={
+                        "feature_version": "elo-form-v1",
+                        "schema_version": "feature-schema-v1",
+                    },
+                    evaluation_status="passed",
+                )
+                active = activate_model_version(
+                    session,
+                    model_id=model_id,
+                    model_version=model_version,
+                    evaluation_id=evaluation_id,
+                    activated_at=now,
+                    activated_by="integration-test",
+                    activation_reason="passed lineage integration evaluation",
+                )
+                assert model.evaluation_status == "passed"
+                assert evaluation.artifact_content_hash == artifact_sha256
+                assert active.evaluation_id == evaluation_id
+
+        with Session(postgres_test_engine) as session:
+            _assert_test_database(session)
+            stored_model = session.get(ModelVersion, (model_id, model_version))
+            stored_training_run = session.get(TrainingRun, training_run_id)
+            stored_evaluation = session.get(ModelEvaluation, evaluation_id)
+            stored_active = session.get(ActiveModel, model_id)
+            assert stored_model.artifact_content_hash == artifact_sha256
+            assert stored_model.feature_schema_version == "feature-schema-v1"
+            assert stored_training_run.dataset_sha256 == dataset_sha256
+            assert stored_evaluation.evaluation_data_reference == evaluation_data_reference
+            assert stored_active.model_version == model_version
+            assert stored_active.evaluation_id == evaluation_id
+    finally:
+        with Session(postgres_test_engine) as session:
+            with session.begin():
+                _assert_test_database(session)
+                session.execute(delete(ActiveModel).where(ActiveModel.model_id == model_id))
+                session.execute(delete(ModelEvaluation).where(ModelEvaluation.model_id == model_id))
+                session.execute(delete(ModelVersion).where(ModelVersion.model_id == model_id))
+                session.execute(delete(TrainingRun).where(TrainingRun.training_run_id == training_run_id))

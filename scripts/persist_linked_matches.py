@@ -10,8 +10,11 @@ must include an explicit UTC offset or timezone. No source-local date is assumed
 to be UTC by this command.
 """
 import argparse
+from datetime import datetime
 import os
 from pathlib import Path
+from typing import Any
+from uuid import UUID
 
 import pandas as pd
 
@@ -19,7 +22,7 @@ from src.db.ingestion import persist_linked_records
 from src.db.session import session_scope
 
 
-def load_linked_records(path: Path) -> list[dict]:
+def load_linked_records(path: Path) -> list[dict[Any, Any]]:
     if not path.exists():
         raise FileNotFoundError(f"linked-record file not found: {path}")
     suffix = path.suffix.lower()
@@ -44,7 +47,7 @@ def load_database_url() -> str:
     raise RuntimeError("Set DATABASE_URL or create a local .env file")
 
 
-def load_verified_event_times(path: Path) -> dict[str, pd.Timestamp]:
+def load_verified_event_times(path: Path) -> dict[str | UUID, datetime]:
     frame = pd.read_csv(path, dtype={"canonical_match_id": str, "event_time": str})
     required = {"canonical_match_id", "event_time"}
     missing = required.difference(frame.columns)
@@ -53,8 +56,14 @@ def load_verified_event_times(path: Path) -> dict[str, pd.Timestamp]:
     if frame["canonical_match_id"].duplicated().any():
         raise ValueError("event-times CSV contains duplicate canonical_match_id values")
 
-    event_times = {}
+    event_times: dict[str | UUID, datetime] = {}
     for row in frame.itertuples(index=False):
+        if not isinstance(row.canonical_match_id, str) or not row.canonical_match_id.strip():
+            raise ValueError("event-times CSV requires a non-empty canonical_match_id")
+        if not isinstance(row.event_time, str):
+            raise ValueError(
+                f"event_time for {row.canonical_match_id} must include a timezone offset"
+            )
         event_time = pd.Timestamp(row.event_time)
         if pd.isna(event_time) or event_time.tzinfo is None or event_time.utcoffset() is None:
             raise ValueError(

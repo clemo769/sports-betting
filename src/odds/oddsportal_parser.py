@@ -5,16 +5,22 @@ for a match page and returns a structured snapshot. Use responsibly and respect
 site ToS.
 """
 from bs4 import BeautifulSoup
-from typing import List, Dict
+from typing import TypedDict
 
 
-def parse_oddsportal_match(html: str) -> List[Dict]:
+class OddsPortalResult(TypedDict):
+    bookie: str | None
+    selection: str
+    price: float
+
+
+def parse_oddsportal_match(html: str) -> list[OddsPortalResult]:
     """Parse OddsPortal match page and extract odds tables.
 
     Returns a list of dicts: {bookie, market, selection, price}
     """
     soup = BeautifulSoup(html, "lxml")
-    results = []
+    results: list[OddsPortalResult] = []
     # OddsPortal often has tables with class 'odds' or 'table-main'
     for table in soup.select("table"):
         # Heuristic: table contains decimal numbers representing odds

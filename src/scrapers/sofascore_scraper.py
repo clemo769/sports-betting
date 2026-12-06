@@ -10,11 +10,19 @@ import time
 import json
 import logging
 from pathlib import Path
-from typing import List, Dict, Optional
+from typing import Any, Optional, TypeGuard
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type, before_sleep_log
 from src.normalization.team_aliases import to_canonical
 
 LOG = logging.getLogger("sofascore_scraper")
+
+
+def _is_json_object(value: object) -> TypeGuard[dict[str, Any]]:
+    return isinstance(value, dict)
+
+
+def _is_json_array(value: object) -> TypeGuard[list[Any]]:
+    return isinstance(value, list)
 
 
 class SofaScoreScraper:
@@ -45,7 +53,7 @@ class SofaScoreScraper:
             LOG.exception("GET failed: %s", url)
             return None
 
-    def fetch_match_list(self, league_slug: str, season: str) -> List[Dict]:
+    def fetch_match_list(self, league_slug: str, season: str) -> list[dict[str, Any]]:
         """Fetch a season match list for a league.
 
         This is a lightweight implementation that attempts to find match links
@@ -58,11 +66,11 @@ class SofaScoreScraper:
         if not html:
             return []
         soup = BeautifulSoup(html, "lxml")
-        matches = []
+        matches: list[dict[str, Any]] = []
         # Try to find links to matches using anchor tags, fallback to embedded JSON
         for a in soup.select("a[href*='/match/']"):
             href = a.get("href")
-            if not href:
+            if not isinstance(href, str) or not href:
                 continue
             if "/match/" not in href:
                 continue
@@ -79,7 +87,7 @@ class SofaScoreScraper:
                             home_team = to_canonical(parts[0])
                             away_team = to_canonical(parts[1])
                         break
-            entry = {"match_url": match_url, "title": title}
+            entry: dict[str, Any] = {"match_url": match_url, "title": title}
             if home_team:
                 entry["home_team"] = home_team
             if away_team:
@@ -99,8 +107,8 @@ class SofaScoreScraper:
                             data = json.loads(jtext)
                             # navigate common paths where fixtures might exist
                             # Best-effort: look for "fixtures" or "events" keys
-                            def walk_dict(d):
-                                if isinstance(d, dict):
+                            def walk_dict(d: Any) -> Any:
+                                if _is_json_object(d):
                                     for k, v in d.items():
                                         if k and ("fixture" in k.lower() or "match" in k.lower()):
                                             return v
@@ -108,7 +116,7 @@ class SofaScoreScraper:
                                         r = walk_dict(v)
                                         if r:
                                             return r
-                                elif isinstance(d, list):
+                                elif _is_json_array(d):
                                     for item in d:
                                         r = walk_dict(item)
                                         if r:
@@ -116,10 +124,10 @@ class SofaScoreScraper:
                                 return None
 
                             fixtures = walk_dict(data)
-                            if fixtures and isinstance(fixtures, list):
+                            if fixtures and _is_json_array(fixtures):
                                 for item in fixtures[:500]:
                                     try:
-                                        if isinstance(item, dict) and item.get("id"):
+                                        if _is_json_object(item) and item.get("id"):
                                             murl = f"https://www.sofascore.com/match/{item.get('id')}"
                                             title = item.get("name")
                                             # Try to extract explicit home/away from known keys
@@ -159,8 +167,8 @@ class SofaScoreScraper:
                         continue
 
         # Deduplicate by URL
-        seen = set()
-        dedup = []
+        seen: set[str] = set()
+        dedup: list[dict[str, Any]] = []
         for m in matches:
             u = m.get("match_url")
             if not u or u in seen:
@@ -169,7 +177,7 @@ class SofaScoreScraper:
             dedup.append(m)
         return dedup
 
-    def fetch_match_events(self, match_url: str) -> Dict:
+    def fetch_match_events(self, match_url: str) -> Any:
         """Fetch structured match event data from a match page.
 
         Returns a dict with raw events and metadata. Parsing is defensive and
@@ -180,7 +188,7 @@ class SofaScoreScraper:
             return {}
         soup = BeautifulSoup(html, "lxml")
         # Attempt to find embedded JSON data in the page
-        data = {}
+        data: Any = {}
         for script in soup.find_all("script"):
             if script.string and "window.__INITIAL_STATE__" in script.string:
                 try:
@@ -205,7 +213,7 @@ class SofaScoreScraper:
 
         return data
 
-    def save_raw(self, data: Dict, dest: Path):
+    def save_raw(self, data: Any, dest: Path):
         dest.parent.mkdir(parents=True, exist_ok=True)
         with dest.open("w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)

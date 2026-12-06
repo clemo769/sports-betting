@@ -6,12 +6,17 @@ from sqlalchemy import CHAR, DateTime, Text
 
 from src.db.base import Base
 from src.db.models import (
+    ActiveModel,
     FeatureSet,
     Match,
+    MarketDefinition,
+    ModelFamily,
+    ModelEvaluation,
     ModelVersion,
     Prediction,
     ResultObservation,
     SourceRecord,
+    TrainingRun,
 )
 from src.db.repositories import MatchRepository
 from src.db.session import create_session_factory, create_test_session_factory
@@ -20,9 +25,14 @@ from src.db.session import create_session_factory, create_test_session_factory
 def test_orm_metadata_covers_all_migrated_domain_tables():
     assert set(Base.metadata.tables) == {
         "match",
+        "market_definition",
+        "model_family",
         "source_record",
         "feature_set",
         "model",
+        "training_run",
+        "model_evaluation",
+        "active_model",
         "prediction",
         "result_observation",
     }
@@ -33,6 +43,42 @@ def test_model_uses_composite_identity():
         "model_id",
         "model_version",
     ]
+
+
+def test_model_lineage_tables_reference_exact_runs_versions_and_evaluations():
+    model_training_foreign_keys = {
+        tuple(column.name for column in constraint.columns): tuple(
+            element.target_fullname for element in constraint.elements
+        )
+        for constraint in ModelVersion.__table__.foreign_key_constraints
+    }
+    evaluation_foreign_keys = {
+        tuple(column.name for column in constraint.columns): tuple(
+            element.target_fullname for element in constraint.elements
+        )
+        for constraint in ModelEvaluation.__table__.foreign_key_constraints
+    }
+    activation_foreign_keys = {
+        tuple(column.name for column in constraint.columns): tuple(
+            element.target_fullname for element in constraint.elements
+        )
+        for constraint in ActiveModel.__table__.foreign_key_constraints
+    }
+
+    assert model_training_foreign_keys[("training_run_id",)] == ("training_run.training_run_id",)
+    assert evaluation_foreign_keys[("model_id", "model_version")] == (
+        "model.model_id", "model.model_version"
+    )
+    assert activation_foreign_keys[("model_id", "model_version")] == (
+        "model.model_id", "model.model_version"
+    )
+    assert activation_foreign_keys[("evaluation_id", "model_id", "model_version")] == (
+        "model_evaluation.evaluation_id",
+        "model_evaluation.model_id",
+        "model_evaluation.model_version",
+    )
+    assert ModelVersion.__table__.c.artifact_content_hash.nullable
+    assert not ModelEvaluation.__table__.c.artifact_content_hash.nullable
 
 
 def test_source_record_keeps_database_column_and_public_source_id_mapping():
@@ -128,6 +174,108 @@ def _load_temporal_migration():
     return module
 
 
+def _load_model_lineage_migration():
+    migration_path = (
+        Path(__file__).parents[1] / "alembic" / "versions" / "0007_model_lineage.py"
+    )
+    spec = importlib.util.spec_from_file_location("m1_model_lineage_migration", migration_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _load_sport_market_identity_migration():
+    migration_path = (
+        Path(__file__).parents[1] / "alembic" / "versions" / "0008_sport_market_identity.py"
+    )
+    spec = importlib.util.spec_from_file_location("m1_sport_market_identity_migration", migration_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_sport_market_identity_migration_adds_identity_contracts(monkeypatch):
+    migration = _load_sport_market_identity_migration()
+
+    class OperationRecorder:
+        def __init__(self):
+            self.calls = []
+
+        def __getattr__(self, operation):
+            def record(*args, **kwargs):
+                self.calls.append((operation, args, kwargs))
+
+            return record
+
+    upgrade = OperationRecorder()
+    monkeypatch.setattr(migration, "op", upgrade)
+    migration.upgrade()
+
+    assert migration.revision == "0008_sport_market_identity"
+    assert migration.down_revision == "0007_model_lineage"
+    created_tables = {
+        args[0]
+        for operation, args, _ in upgrade.calls
+        if operation == "create_table"
+    }
+    assert created_tables == {"market_definition", "model_family"}
+    assert "uq_market_definition_identity_sport" in {
+        constraint.name
+        for operation, args, _ in upgrade.calls
+        if operation == "create_table" and args[0] == "market_definition"
+        for constraint in args[1:]
+        if hasattr(constraint, "name")
+    }
+    assert MarketDefinition.__tablename__ in Base.metadata.tables
+    assert ModelFamily.__tablename__ in Base.metadata.tables
+    family_backfill = [
+        str(args[0]) for operation, args, _ in upgrade.calls if operation == "execute"
+    ]
+    assert any("'unknown'" in statement and "FROM model" in statement for statement in family_backfill)
+    added_columns = {
+        (args[0], args[1].name)
+        for operation, args, _ in upgrade.calls
+        if operation == "add_column"
+    }
+    assert ("training_run", "market_identity_sha256") in added_columns
+    assert ("model", "market_identity_status") in added_columns
+    assert ("model_evaluation", "identity_status") in added_columns
+    assert ("active_model", "market_identity_sha256") in added_columns
+    assert ("prediction", "sport_code") in added_columns
+    assert not any(
+        operation == "create_check_constraint"
+        and args[0] == "ck_training_run_completed_identity_verified"
+        for operation, args, _ in upgrade.calls
+    )
+    assert any(
+        operation == "create_index"
+        and args[0] == "uq_active_model_market_identity"
+        and kwargs.get("unique") is True
+        for operation, args, kwargs in upgrade.calls
+    )
+
+
+def test_sport_market_identity_migration_refuses_downgrade_with_verified_data(monkeypatch):
+    migration = _load_sport_market_identity_migration()
+
+    class ScalarResult:
+        def scalar_one(self):
+            return True
+
+    class Connection:
+        def execute(self, statement):
+            assert "market_identity_status = 'verified'" in str(statement)
+            return ScalarResult()
+
+    class OperationRecorder:
+        def get_bind(self):
+            return Connection()
+
+    monkeypatch.setattr(migration, "op", OperationRecorder())
+    with pytest.raises(RuntimeError, match="refusing to downgrade populated"):
+        migration.downgrade()
+
+
 def test_temporal_migration_upgrade_and_downgrade_are_additive(monkeypatch):
     migration = _load_temporal_migration()
 
@@ -181,6 +329,41 @@ def test_temporal_migration_upgrade_and_downgrade_are_additive(monkeypatch):
         and args[0] == "fk_result_observation_supersedes_same_match"
         for operation, args, _ in downgrade.calls
     )
+
+
+def test_model_lineage_migration_adds_records_and_marks_existing_runs_unverified(monkeypatch):
+    migration = _load_model_lineage_migration()
+
+    class OperationRecorder:
+        def __init__(self):
+            self.calls = []
+
+        def __getattr__(self, operation):
+            def record(*args, **kwargs):
+                self.calls.append((operation, args, kwargs))
+
+            return record
+
+    upgrade = OperationRecorder()
+    monkeypatch.setattr(migration, "op", upgrade)
+    migration.upgrade()
+
+    assert migration.revision == "0007_model_lineage"
+    assert migration.down_revision == "0006_temporal_contract"
+    created_tables = {
+        args[0]
+        for operation, args, _ in upgrade.calls
+        if operation == "create_table"
+    }
+    assert created_tables == {"training_run", "model_evaluation", "active_model"}
+    statements = [str(args[0]) for operation, args, _ in upgrade.calls if operation == "execute"]
+    assert any("legacy_unverified" in statement for statement in statements)
+    assert any(
+        operation == "create_foreign_key"
+        and args[0] == "fk_model_training_run_id_training_run"
+        for operation, args, _ in upgrade.calls
+    )
+    assert all(operation not in {"drop_table", "alter_column"} for operation, _, _ in upgrade.calls)
 
 
 @pytest.mark.parametrize("limit", [0, 501, -1])

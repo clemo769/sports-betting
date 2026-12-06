@@ -9,7 +9,11 @@ from uuid import UUID
 import pandas as pd
 
 from src.db.models import SourceRecord
-from src.features.temporal_contract import validate_timezone_aware_utc
+from src.features.temporal_contract import (
+    resolve_source_available_at,
+    validate_timezone_aware_utc,
+)
+from src.source_evidence import is_evidence_dict, is_evidence_list
 from src.temporal import resolve_local_event_time
 
 
@@ -75,6 +79,11 @@ _FIELDS = (
     "scheduled_date_raw",
     "scheduled_time_raw",
     "scheduled_event_time",
+    "schedule_revision",
+    "schedule_revision_status",
+    "scheduled_time",
+    "original_scheduled_time",
+    "actual_event_time",
     "venue_name",
     "venue_country",
     "venue_timezone",
@@ -92,20 +101,21 @@ def _reference(record: SourceRecord) -> dict[str, Any]:
             parsed = json.loads(value)
         except (TypeError, ValueError):
             return {}
-        return parsed if isinstance(parsed, dict) else {}
+        return parsed if is_evidence_dict(parsed) else {}
     return {}
 
 
 def _raw_row_fields(evidence: dict[str, Any]) -> dict[str, Any]:
     row = evidence.get("row")
-    content = row.get("raw_content") if isinstance(row, dict) else None
-    if isinstance(content, dict) and isinstance(content.get("columns"), list) and isinstance(content.get("values"), list):
-        if len(content["columns"]) == len(content["values"]):
+    content = row.get("raw_content") if is_evidence_dict(row) else None
+    if is_evidence_dict(content):
+        columns = content.get("columns")
+        values = content.get("values")
+        if is_evidence_list(columns) and is_evidence_list(values) and len(columns) == len(values):
             return {
                 str(column).strip().casefold(): value
-                for column, value in zip(content["columns"], content["values"])
+                for column, value in zip(columns, values)
             }
-    if isinstance(content, dict):
         return {str(key).strip().casefold(): value for key, value in content.items()}
     return {}
 
@@ -134,7 +144,7 @@ def _pick(raw: dict[str, Any], reference: dict[str, Any], *names: str) -> Any | 
 
 def _raw_venue_value(raw: dict[str, Any], *names: str) -> Any | None:
     venue = raw.get("venue")
-    if not isinstance(venue, dict):
+    if not is_evidence_dict(venue):
         return None
     return _pick(venue, {}, *names)
 
@@ -146,13 +156,13 @@ def _team_field(
     *source_names: str,
 ) -> tuple[Any | None, Any | None, str, dict[str, Any] | None]:
     adapter = evidence.get("adapter_enrichment")
-    team_identity = adapter.get("team_identity") if isinstance(adapter, dict) else None
-    identity = team_identity.get(side) if isinstance(team_identity, dict) else None
+    team_identity = adapter.get("team_identity") if is_evidence_dict(adapter) else None
+    identity = team_identity.get(side) if is_evidence_dict(team_identity) else None
     source_name = None
     canonical_name = None
     status = "unresolved"
     identity_details = None
-    if isinstance(identity, dict):
+    if is_evidence_dict(identity):
         source_name = _nonempty(identity.get("source_name"))
         canonical_name = _nonempty(identity.get("resolved_name"))
         if identity.get("mapping_version") and identity.get("mapping_sha256"):
@@ -169,13 +179,58 @@ def source_record_metadata(record: SourceRecord, availability_status: str) -> tu
     """Extract evidence from one source row; never read fields from Match."""
     reference = _reference(record)
     evidence = reference.get("source_row_evidence")
-    if not isinstance(evidence, dict):
+    if not is_evidence_dict(evidence):
         evidence = {}
     raw = _raw_row_fields(evidence)
+    # Extract schedule revision fields for versioned schedule handling.
+    # The values list carries one revision per source record; use the first dict item.
+    schedule_kickoff = None
+    schedule_kickoff_status = "unresolved"
+    actual_event_time = None
+    actual_event_status = "unresolved"
+    schedule_enrichment = evidence.get("schedule_enrichment")
+    if is_evidence_dict(schedule_enrichment):
+        schedule_values = schedule_enrichment.get("values")
+        if is_evidence_list(schedule_values):
+            for schedule_item in schedule_values:
+                if not is_evidence_dict(schedule_item):
+                    continue
+                schedule_revision = schedule_item.get("revision")
+                if isinstance(schedule_revision, (int, str)):
+                    raw["schedule_revision"] = str(schedule_revision)
+                    raw["schedule_revision_status"] = "source_row_evidence"
+                kickoff = schedule_item.get("kickoff_utc")
+                if kickoff is not None:
+                    try:
+                        if isinstance(kickoff, str):
+                            kickoff = datetime.fromisoformat(kickoff)
+                        schedule_kickoff = validate_timezone_aware_utc(kickoff, "kickoff_utc")
+                        schedule_kickoff_status = "source_row_evidence"
+                    except (TypeError, ValueError):
+                        schedule_kickoff = None
+                        schedule_kickoff_status = "invalid_kickoff_utc"
+                actual_kickoff = schedule_item.get("actual_kickoff_utc") or schedule_item.get("actual_event_time")
+                if actual_kickoff is not None:
+                    try:
+                        if isinstance(actual_kickoff, str):
+                            actual_kickoff = datetime.fromisoformat(actual_kickoff)
+                        actual_event_time = validate_timezone_aware_utc(actual_kickoff, "actual_event_time")
+                        actual_event_status = "source_row_evidence"
+                    except (TypeError, ValueError):
+                        actual_event_time = None
+                        actual_event_status = "invalid_actual_event_time"
+                break
+    # Preserve schedule availability as evidence, not as authoritative DB timestamp
+    raw["schedule_available_at"] = record.source_available_ts
+    if record.source_available_ts is not None:
+        try:
+            raw["schedule_available_at"] = validate_timezone_aware_utc(record.source_available_ts, "schedule_available_at")
+        except ValueError:
+            raw["schedule_available_at"] = None
     adapter = evidence.get("adapter_enrichment")
-    adapter = adapter if isinstance(adapter, dict) else {}
+    adapter = adapter if is_evidence_dict(adapter) else {}
     venue_enrichment = adapter.get("venue_metadata")
-    venue_enrichment = venue_enrichment if isinstance(venue_enrichment, dict) else {}
+    venue_enrichment = venue_enrichment if is_evidence_dict(venue_enrichment) else {}
     sidecar_values = venue_enrichment.get("values")
     sidecar_unknown = bool(sidecar_values) and venue_enrichment.get("availability_status") != "verified"
 
@@ -258,16 +313,31 @@ def source_record_metadata(record: SourceRecord, availability_status: str) -> tu
         "scheduled_date_raw": (str(date_raw) if date_raw is not None else None, "source_row_evidence" if date_raw is not None else "unresolved"),
         "scheduled_time_raw": (str(time_raw) if time_raw is not None else None, "source_row_evidence" if time_raw is not None else "unresolved"),
         "scheduled_event_time": (event_time, event_time_status),
+        "schedule_revision": (
+            str(raw.get("schedule_revision")) if raw.get("schedule_revision") is not None else None,
+            "source_row_evidence" if raw.get("schedule_revision") is not None else "unresolved",
+        ),
+        "schedule_revision_status": (
+            "source_row_evidence" if raw.get("schedule_revision") is not None else None,
+            "source_row_evidence" if raw.get("schedule_revision") is not None else "unresolved",
+        ),
+        # Per-record schedule kickoff (revision-scoped) and actual event time.
+        "scheduled_time": (schedule_kickoff, schedule_kickoff_status),
+        "original_scheduled_time": (schedule_kickoff, schedule_kickoff_status),
+        "actual_event_time": (actual_event_time, actual_event_status),
         "venue_name": (reference_venue_name, venue_status),
         "venue_country": (reference_venue_country, venue_status if reference_venue_country is not None else "unresolved"),
         "venue_timezone": (timezone_name, timezone_status),
         "timezone_resolution_basis": (timezone_basis, "source_row_evidence" if timezone_basis is not None else "unresolved"),
         "match_status": (str(status_raw) if status_raw is not None else None, "source_row_evidence" if status_raw is not None else "unresolved"),
     }
-    snapshot = evidence.get("snapshot") if isinstance(evidence.get("snapshot"), dict) else {}
-    row = evidence.get("row") if isinstance(evidence.get("row"), dict) else {}
-    row_identity = evidence.get("identity") if isinstance(evidence.get("identity"), dict) else {}
-    evidence_ref = {
+    snapshot = evidence.get("snapshot")
+    snapshot = snapshot if is_evidence_dict(snapshot) else {}
+    row = evidence.get("row")
+    row = row if is_evidence_dict(row) else {}
+    row_identity = evidence.get("identity")
+    row_identity = row_identity if is_evidence_dict(row_identity) else {}
+    evidence_ref: dict[str, Any] = {
         "source_record_id": str(record.source_record_id),
         "source": record.source,
         "legacy_source_id": record.source_id,
@@ -286,19 +356,119 @@ def source_record_metadata(record: SourceRecord, availability_status: str) -> tu
     return values, evidence_ref
 
 
+_SCHEDULE_TIME_FIELDS = frozenset({
+    "scheduled_time",
+    "original_scheduled_time",
+    "actual_event_time",
+    "schedule_revision",
+    "schedule_revision_status",
+})
+
+
+def _record_authoritative_availability(record: SourceRecord) -> datetime | None:
+    """Resolve the authoritative availability instant, mirroring as_of._availability.
+
+    Returns None when the availability basis cannot establish verified accessibility
+    (e.g. provider publication alone), so such records never contribute a schedule
+    revision to a resolved kickoff.
+    """
+    reference = _reference(record)
+    source_snapshot_sha256 = reference.get("source_snapshot_sha256") or reference.get("snapshot_sha256")
+    source_snapshot_id = reference.get("source_snapshot_id") or reference.get("snapshot_id")
+    try:
+        return resolve_source_available_at(
+            availability_basis=record.availability_basis,
+            source_available_ts=record.source_available_ts,
+            source_published_ts=record.source_published_ts,
+            first_observed_at=record.first_observed_at,
+            snapshot_available_at=record.snapshot_available_at,
+            snapshot_id=source_snapshot_id,
+            snapshot_sha256=source_snapshot_sha256,
+            source_record_id=str(record.source_record_id),
+        )
+    except ValueError:
+        return None
+
+
+def _resolve_group(
+    entries: list[tuple[Any, dict[str, Any]]],
+) -> MetadataField:
+    """Resolve a single availability-timestamp group into one metadata field.
+
+    Conflicting values within the group are never chosen arbitrarily; the group
+    resolves to an explicit ``conflict`` status.
+    """
+    canonical_values = {
+        json.dumps(
+            value.isoformat() if isinstance(value, datetime) else value,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        for value, _ in entries
+    }
+    evidence_refs = tuple(sorted(
+        (evidence_ref for _, evidence_ref in entries),
+        key=lambda item: (item["source"], item["source_record_id"]),
+    ))
+    if len(canonical_values) > 1:
+        return MetadataField(None, "conflict", evidence_refs)
+    value, _ = entries[0]
+    status = "source_row_evidence" if len(entries) == 1 else "corroborated"
+    return MetadataField(value, status, evidence_refs)
+
+
 def resolve_match_metadata(
     match_id: UUID,
     candidates: list[tuple[SourceRecord, str]],
+    prediction_cutoff: datetime | None = None,
 ) -> ResolvedMatchMetadata:
-    """Resolve each field by agreement among cutoff-eligible row snapshots."""
-    per_field: dict[str, list[tuple[Any, str, dict[str, Any]]]] = {name: [] for name in _FIELDS}
-    availability_statuses = set()
+    """Resolve each field by agreement among cutoff-eligible row snapshots.
+
+    Schedule revisions are selected by authoritative availability: the revision
+    with the greatest verified availability at or before ``prediction_cutoff``
+    determines ``scheduled_time``; the earliest availability group determines the
+    immutable ``original_scheduled_time``. Conflicting kickoffs within the selected
+    group resolve to an explicit ``conflict`` status rather than an arbitrary pick.
+    """
+    per_field: dict[str, list[tuple[Any, str, dict[str, Any]]]] = {
+        name: [] for name in _FIELDS if name not in _SCHEDULE_TIME_FIELDS
+    }
+    availability_statuses: set[str] = set()
+    # (authoritative_available_at, kickoff, actual_event_time, revision, evidence_ref)
+    revision_entries: list[tuple[datetime, Any, Any, Any, dict[str, Any]]] = []
     for record, availability_status in candidates:
+        # Filter by schedule availability if cutoff provided
+        if prediction_cutoff is not None:
+            schedule_available_at = record.source_available_ts
+            if schedule_available_at is not None:
+                try:
+                    available_at = validate_timezone_aware_utc(schedule_available_at, "schedule_available_at")
+                    if available_at > prediction_cutoff:
+                        # Source not available at cutoff, exclude
+                        continue
+                except ValueError:
+                    # Invalid timestamp, treat as unavailable
+                    continue
+        # Proceed with processing
         values, evidence_ref = source_record_metadata(record, availability_status)
         availability_statuses.add(availability_status)
         for name, (value, status) in values.items():
+            if name in _SCHEDULE_TIME_FIELDS:
+                continue
             if value is not None:
                 per_field[name].append((value, status, evidence_ref))
+        # Schedule revision selection is gated by authoritative availability; a
+        # record that cannot establish verified accessibility never contributes a
+        # kickoff (requirement: missing/unverified availability stays unresolved).
+        authoritative_available_at = _record_authoritative_availability(record)
+        kickoff = values.get("scheduled_time", (None, None))[0]
+        if authoritative_available_at is not None and kickoff is not None:
+            if prediction_cutoff is not None and authoritative_available_at > prediction_cutoff:
+                continue
+            actual_event = values.get("actual_event_time", (None, None))[0]
+            revision = values.get("schedule_revision", (None, None))[0]
+            revision_entries.append((authoritative_available_at, kickoff, actual_event, revision, evidence_ref))
 
     fields: dict[str, MetadataField] = {}
     for name, observations in per_field.items():
@@ -325,6 +495,53 @@ def resolve_match_metadata(
         statuses = {status for _, status, _ in observations}
         status = next(iter(statuses)) if len(statuses) == 1 else "corroborated"
         fields[name] = MetadataField(value, status, evidence_refs)
+
+    # Schedule time fields resolve by availability grouping, not blanket agreement.
+    if revision_entries:
+        groups: dict[datetime, list[tuple[Any, Any, Any, dict[str, Any]]]] = {}
+        for available_at, kickoff, actual_event, revision, evidence_ref in revision_entries:
+            groups.setdefault(available_at, []).append((kickoff, actual_event, revision, evidence_ref))
+        latest_available_at = max(groups)
+        earliest_available_at = min(groups)
+        latest_group = groups[latest_available_at]
+
+        fields["scheduled_time"] = _resolve_group(
+            [(kickoff, evidence_ref) for kickoff, _, _, evidence_ref in latest_group]
+        )
+        fields["original_scheduled_time"] = _resolve_group(
+            [(kickoff, evidence_ref) for kickoff, _, _, evidence_ref in groups[earliest_available_at]]
+        )
+        # schedule_revision reflects the selected (latest) availability group only.
+        revision_values = [(revision, evidence_ref) for _, _, revision, evidence_ref in latest_group if revision is not None]
+        if revision_values:
+            fields["schedule_revision"] = _resolve_group(revision_values)
+            fields["schedule_revision_status"] = MetadataField(
+                fields["schedule_revision"].status if fields["schedule_revision"].value is not None else None,
+                "source_row_evidence" if fields["schedule_revision"].value is not None else "unresolved",
+                fields["schedule_revision"].evidence,
+            )
+        else:
+            fields["schedule_revision"] = MetadataField(None, "unresolved", ())
+            fields["schedule_revision_status"] = MetadataField(None, "unresolved", ())
+        actual_entries = [
+            (actual_event, evidence_ref)
+            for _, _, actual_event, _, evidence_ref in revision_entries
+            if actual_event is not None
+        ]
+        if actual_entries:
+            actual_groups: dict[datetime, list[tuple[Any, dict[str, Any]]]] = {}
+            for available_at, _, actual_event, _, evidence_ref in revision_entries:
+                if actual_event is not None:
+                    actual_groups.setdefault(available_at, []).append((actual_event, evidence_ref))
+            fields["actual_event_time"] = _resolve_group(actual_groups[max(actual_groups)])
+        else:
+            fields["actual_event_time"] = MetadataField(None, "unresolved", ())
+    else:
+        fields["scheduled_time"] = MetadataField(None, "unresolved", ())
+        fields["original_scheduled_time"] = MetadataField(None, "unresolved", ())
+        fields["actual_event_time"] = MetadataField(None, "unresolved", ())
+        fields["schedule_revision"] = MetadataField(None, "unresolved", ())
+        fields["schedule_revision_status"] = MetadataField(None, "unresolved", ())
 
     if availability_statuses == {"verified"}:
         overall_availability = "verified"

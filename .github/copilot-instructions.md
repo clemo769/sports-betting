@@ -5,6 +5,7 @@ Copilot is the primary developer of this project. Credit efficiency means less w
 Scoped files in `.github/instructions/` (Postman, via `applyTo`) apply only to their matching files and add to this protocol without conflict.
 
 ## 1. Scope
+- Treat each assignment as one clearly defined engineering objective. Complete that objective without unsolicited work.
 - Work within the assigned task. Identify the relevant files, modules and dependencies first and avoid unrelated directories.
 - No unrelated features, refactors or speculative improvements.
 - Widen scope when technically required (callers, schema, migrations, tests), and state the reason.
@@ -12,8 +13,11 @@ Scoped files in `.github/instructions/` (Postman, via `applyTo`) apply only to t
 
 ## 2. Exploration
 - Read the relevant instructions and task-specific docs before starting.
+- For multi-file work, trace affected data flow across implementation, tests, contracts, and reusable fixtures before editing.
+- Establish expected behavior and edge cases, then make one concise implementation plan. Do not rediscover architecture already established in the current context.
 - Use targeted search (symbol, filename, exact string) before recursive or semantic search. Read whole relevant ranges rather than many tiny reads.
 - Do not re-read unchanged files or re-verify findings already established in the session.
+- Avoid repeated patch attempts caused by insufficient initial inspection.
 - Do not produce large repository summaries. Report only what the task needs.
 - Investigate dependencies whenever they affect correctness.
 
@@ -25,6 +29,7 @@ Scoped files in `.github/instructions/` (Postman, via `applyTo`) apply only to t
 
 ## 4. Implementation
 - Deliver the complete requested functionality. No stubs or half-finished work to save tokens.
+- Resolve cross-component contracts before dependent edits, and group logically related changes when that reduces unnecessary iteration.
 - Prefer minimal, reviewable changes that reuse existing abstractions. Add dependencies only with justification.
 - Source code, schemas, migrations, APIs, frontend, tests and infrastructure are all in scope when the task requires them.
 - No comments that restate code. No new documentation files unless requested.
@@ -38,6 +43,7 @@ Scoped files in `.github/instructions/` (Postman, via `applyTo`) apply only to t
 ## 6. Testing
 - Run focused tests for the affected components while developing.
 - Run the broader suite (and PostgreSQL integration tests when persistence, queries or migrations changed) before finishing significant changes.
+- Do not repeat a successful test unless a later change could affect its result.
 - Investigate regressions. Never weaken, delete or skip tests to get green.
 - Never skip essential validation to save credits.
 
@@ -62,3 +68,4 @@ Each task ends when: the requested functionality is implemented, necessary tests
 
 ## 10. Task report
 End each assignment with a concise report: objective, implementation, files created or modified, tests run with results, outstanding issues or dependencies, next steps. Keep it short.
+- Do not claim measured credit savings without supporting usage telemetry.

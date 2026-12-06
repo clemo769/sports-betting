@@ -1,4 +1,6 @@
 from datetime import datetime, timezone
+import hashlib
+import json
 from uuid import uuid4
 
 import pandas as pd
@@ -6,6 +8,11 @@ import pytest
 
 from src.features.feature_builder import build_features, compute_elo_series, compute_form_series
 from src.features.temporal_contract import is_available, validate_prediction_cutoff
+from src.models.artifact_storage import sha256_file
+from src.models.training_configuration import (
+    TRAINING_CONFIGURATION_VERSION,
+    TrainingConfiguration,
+)
 from src.models import train_baseline
 from src.models.train_baseline import prepare_training_data
 
@@ -79,7 +86,7 @@ def test_training_labels_stay_with_feature_match_after_sorting(tmp_path):
     labels_path = tmp_path / "labels.csv"
     features.to_parquet(features_path, index=False)
     labels.to_csv(labels_path, index=False)
-    prepared = prepare_training_data(features_path, labels_path)
+    prepared = prepare_training_data(features_path, labels_path, legacy_exploratory=True)
     assert prepared[["match_id", "home_elo", "label_value"]].to_dict("records") == [
         {"match_id": "early", "home_elo": 1, "label_value": 1},
         {"match_id": "late", "home_elo": 2, "label_value": 0},
@@ -99,13 +106,84 @@ def test_model_registration_uses_explicit_schema_metadata_and_transaction(monkey
     monkeypatch.setattr(train_baseline, "session_scope", lambda database_url: SessionContext())
     monkeypatch.setattr(
         train_baseline,
+        "_local_artifact_uri",
+        lambda path: "local://models/artifacts/test/model.json",
+    )
+    monkeypatch.setattr(
+        train_baseline,
         "persist_model_version",
         lambda session, **kwargs: captured.update(session=session, **kwargs),
+    )
+    monkeypatch.setattr(
+        train_baseline,
+        "persist_training_run",
+        lambda session, **kwargs: captured.update(training_run=kwargs),
+    )
+    monkeypatch.setattr(
+        train_baseline,
+        "persist_model_evaluation",
+        lambda session, **kwargs: captured.update(evaluation=kwargs),
     )
     features_path = tmp_path / "features.parquet"
     labels_path = tmp_path / "labels.csv"
     artifact_path = tmp_path / "model.json"
+    artifact_path.write_bytes(b"registered-model")
     model_id, training_run_id = uuid4(), uuid4()
+    training_data_reference = {
+        "training_contract_version": "asof-training-v1",
+        "dataset_uri": "local://models/datasets/" + "a" * 64 + ".parquet",
+        "dataset_sha256": "a" * 64,
+        "example_count": 12,
+        "prediction_mode": "STRICT_PRE_MATCH",
+        "label_market": "O/U_2.5",
+        "feature_versions": ["features-v1"],
+    }
+    training_configuration = TrainingConfiguration(
+        configuration_version=TRAINING_CONFIGURATION_VERSION,
+        algorithm="xgboost.xgb.train",
+        model_type="xgboost",
+        hyperparameters={"seed": 21},
+        random_seed=21,
+        feature_names=("home_elo", "away_elo", "home_form_last3", "away_form_last3"),
+        target_definition={"market": "O/U_2.5", "rule": "total_goals > 2"},
+        preprocessing={"missing_values": "replace with zero"},
+        split_policy={"method": "chronological"},
+        dataset_reference={
+            "dataset_sha256": "a" * 64,
+            "dataset_uri": "local://models/datasets/" + "a" * 64 + ".parquet",
+        },
+        feature_contracts={
+            "feature_versions": ["features-v1"],
+            "schema_versions": ["schema-v1"],
+        },
+        code_revision={"git_commit": "abc123"},
+        runtime_versions={"python": "3.13"},
+        training_timestamp="2026-11-09T12:00:00+00:00",
+    ).to_dict()
+    configuration_reference = {
+        "configuration": training_configuration,
+        "configuration_sha256": hashlib.sha256(
+            json.dumps(training_configuration, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest(),
+    }
+    training_data_reference.update({
+        "training_configuration_sha256": configuration_reference["configuration_sha256"],
+        "code_revision": training_configuration["code_revision"],
+        "runtime_versions": training_configuration["runtime_versions"],
+    })
+    evaluation_record = {
+        "evaluation_id": uuid4(),
+        "evaluation_dataset_sha256": "b" * 64,
+        "evaluation_data_reference": {
+            "dataset_sha256": "b" * 64,
+            "training_dataset_sha256": "a" * 64,
+        },
+        "evaluation_period_start": datetime(2026, 1, 1, tzinfo=timezone.utc),
+        "evaluation_period_end": datetime(2026, 2, 1, tzinfo=timezone.utc),
+        "metrics": {"log_loss": 0.5},
+        "evaluation_configuration": {"final_holdout_only": True},
+        "evaluation_status": "passed",
+    }
 
     train_baseline.register_model_version(
         "postgresql://test",
@@ -113,27 +191,90 @@ def test_model_registration_uses_explicit_schema_metadata_and_transaction(monkey
         model_version="v1.2.0",
         feature_version="features-v1",
         training_run_id=training_run_id,
-        features_path=features_path,
-        labels_path=labels_path,
+        training_data_reference=training_data_reference,
         artifact_path=artifact_path,
-        configuration_reference={"objective": "binary:logistic"},
+        artifact_content_hash=sha256_file(artifact_path),
+        feature_schema_version="schema-v1",
+        configuration_reference=configuration_reference,
+        evaluation_record=evaluation_record,
     )
 
-    assert captured == {
+    model_values = {
+        key: value for key, value in captured.items()
+        if key not in {"training_run", "evaluation"}
+    }
+    assert model_values == {
         "session": "session",
         "model_id": model_id,
         "model_version": "v1.2.0",
         "model_type": "xgboost",
         "feature_version": "features-v1",
         "training_run_id": training_run_id,
-        "training_data_reference": {
-            "features_path": str(features_path.resolve()),
-            "labels_path": str(labels_path.resolve()),
-        },
-        "artifact_reference": str(artifact_path.resolve()),
-        "configuration_reference": {"objective": "binary:logistic"},
+        "training_data_reference": training_data_reference,
+        "artifact_reference": "local://models/artifacts/test/model.json",
+        "artifact_content_hash": sha256_file(artifact_path),
+        "feature_schema_version": "schema-v1",
+        "configuration_reference": configuration_reference,
         "evaluation_status": "unevaluated",
     }
+    assert captured["training_run"]["training_run_id"] == training_run_id
+    assert captured["evaluation"]["evaluation_status"] == "passed"
+    with pytest.raises(ValueError, match="training configuration hash does not match"):
+        train_baseline.register_model_version(
+            "postgresql://test",
+            model_id=model_id,
+            model_version="v1.2.0",
+            feature_version="features-v1",
+            training_run_id=training_run_id,
+            training_data_reference=training_data_reference,
+            artifact_path=artifact_path,
+            artifact_content_hash=sha256_file(artifact_path),
+            feature_schema_version="schema-v1",
+            configuration_reference={**configuration_reference, "configuration_sha256": None},
+            evaluation_record=evaluation_record,
+        )
+    with pytest.raises(ValueError, match="artifact hash does not match"):
+        train_baseline.register_model_version(
+            "postgresql://test",
+            model_id=model_id,
+            model_version="v1.2.0",
+            feature_version="features-v1",
+            training_run_id=training_run_id,
+            training_data_reference=training_data_reference,
+            artifact_path=artifact_path,
+            artifact_content_hash="f" * 64,
+            feature_schema_version="schema-v1",
+            configuration_reference=configuration_reference,
+            evaluation_record=evaluation_record,
+        )
+
+
+def test_legacy_exploratory_training_cannot_register_a_model(tmp_path):
+    with pytest.raises(ValueError, match="cannot register a model"):
+        train_baseline.train(
+            tmp_path / "features.parquet",
+            tmp_path / "labels.csv",
+            tmp_path / "models",
+            legacy_exploratory=True,
+            register_model=True,
+            model_id=uuid4(),
+            model_version="v1",
+            feature_version="features-v1",
+        )
+
+
+def test_strict_training_rejects_legacy_feature_and_label_artifacts(tmp_path):
+    features_path = tmp_path / "features.parquet"
+    labels_path = tmp_path / "labels.csv"
+    pd.DataFrame([{"match_id": str(uuid4()), "home_elo": 1500.0}]).to_parquet(
+        features_path, index=False
+    )
+    pd.DataFrame([{"match_id": str(uuid4()), "market": "O/U_2.5", "label_value": 1}]).to_csv(
+        labels_path, index=False
+    )
+
+    with pytest.raises(ValueError, match="separate legacy labels require legacy_exploratory=True"):
+        prepare_training_data(features_path, labels_path)
 
 
 def test_prediction_cutoff_requires_known_availability():

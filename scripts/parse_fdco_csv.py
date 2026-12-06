@@ -213,6 +213,18 @@ def parse(
             "away_team": away,
             "home_goals": home_goals,
             "away_goals": away_goals,
+            "result_finality": {
+                "status": "final" if home_goals is not None and away_goals is not None else "unknown",
+                "evidence_basis": "fdco_full_time_goal_fields",
+                "evidence_fields": ["FTHG", "FTAG"],
+                "reason": None if home_goals is not None and away_goals is not None else "full_time_goals_missing",
+            },
+            "result_finality": {
+                "status": "final" if home_goals is not None and away_goals is not None else "unknown",
+                "evidence_basis": "fdco_full_time_goal_fields",
+                "evidence_fields": ["FTHG", "FTAG"],
+                "reason": None if home_goals is not None and away_goals is not None else "full_time_goals_missing",
+            },
             # provenance fields
             "source": source,
             "source_id": source_id,

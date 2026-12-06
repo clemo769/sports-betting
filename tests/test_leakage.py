@@ -1,11 +1,12 @@
 import pandas as pd
 from pathlib import Path
-from src.features.feature_builder import compute_elo_series, build_features
+
+from src.features.feature_builder import build_features
 
 
-def make_sample_matches(tmp_path: Path):
+def make_sample_matches(tmp_path: Path) -> Path:
     # create three historical matches, target match, and a future match
-    rows = [
+    rows: list[dict[str, str | int]] = [
         {"match_id": "m1", "league": "l", "season": "s", "match_date_utc": "2023-01-01T12:00:00", "home_team": "A", "away_team": "B", "home_goals": 1, "away_goals": 0},
         {"match_id": "m2", "league": "l", "season": "s", "match_date_utc": "2023-01-05T12:00:00", "home_team": "B", "away_team": "C", "home_goals": 0, "away_goals": 2},
         {"match_id": "m3", "league": "l", "season": "s", "match_date_utc": "2023-01-10T12:00:00", "home_team": "C", "away_team": "A", "home_goals": 1, "away_goals": 1},

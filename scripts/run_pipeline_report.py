@@ -81,11 +81,16 @@ else:
 
 # Run training script and capture metrics
 print('\nRunning training...')
-train_cmd = [sys.executable, 'src/models/train_baseline.py', '--features', str(features_path), '--labels', str(labels_path), '--out', 'models']
+train_cmd = [sys.executable, 'src/models/train_baseline.py', '--legacy-exploratory', '--features', str(features_path), '--labels', str(labels_path), '--out', 'models']
 try:
     subprocess.check_call(train_cmd)
-    metrics_file = Path('models/metrics.txt')
-    if metrics_file.exists():
+    metrics_files = sorted(
+        Path('models/runs').glob('*/evaluation.json'),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
+    if metrics_files:
+        metrics_file = metrics_files[0]
         print('\nTraining metrics:')
         print(metrics_file.read_text())
     else:

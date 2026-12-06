@@ -88,9 +88,11 @@ class ModelResponse(BaseModel):
     model_version: str
     model_type: str
     feature_version: str
+    feature_schema_version: str | None = None
     training_run_id: UUID
     training_data_reference: dict[str, Any]
     artifact_reference: str
+    artifact_content_hash: str | None = None
     configuration_reference: dict[str, Any] | None
     created_at: datetime
     evaluation_status: str

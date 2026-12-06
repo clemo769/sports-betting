@@ -242,6 +242,18 @@ def fetch_matches(
             "away_team": canonical_team(match.get("team2")),
             "home_goals": full_time[0],
             "away_goals": full_time[1],
+            "result_finality": {
+                "status": "final" if full_time[0] is not None and full_time[1] is not None else "unknown",
+                "evidence_basis": "openfootball_score_ft",
+                "evidence_fields": ["score.ft"],
+                "reason": None if full_time[0] is not None and full_time[1] is not None else "full_time_score_missing",
+            },
+            "result_finality": {
+                "status": "final" if full_time[0] is not None and full_time[1] is not None else "unknown",
+                "evidence_basis": "openfootball_score_ft",
+                "evidence_fields": ["score.ft"],
+                "reason": None if full_time[0] is not None and full_time[1] is not None else "full_time_score_missing",
+            },
             "source": "openfootball",
             "source_id": source_id,
             "source_event_ts": event_time_text,

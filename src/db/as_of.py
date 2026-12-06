@@ -11,12 +11,16 @@ from sqlalchemy.orm import Session
 
 from src.db.models import Match, ResultObservation, SourceRecord
 from src.db.match_metadata import ResolvedMatchMetadata, resolve_match_metadata
+from src.db.result_finality import (
+    validate_observation_finality,
+    validate_observation_time_evidence,
+)
 from src.features.temporal_contract import (
     resolve_source_available_at,
     validate_prediction_mode,
     validate_timezone_aware_utc,
 )
-from src.source_evidence import read_source_revision_evidence
+from src.source_evidence import is_evidence_dict, read_source_revision_evidence
 from src.temporal import AvailabilityBasis, PredictionMode
 
 
@@ -66,6 +70,7 @@ class SelectedSourceRecord:
     source_available_ref: str | None
     source_snapshot_id: str | None
     source_snapshot_sha256: str | None
+    revision_evidence: dict[str, Any]
 
 
 @dataclass(frozen=True)
@@ -82,6 +87,8 @@ class SelectedResultObservation:
     supersedes_observation_id: UUID | None
     availability_status: str
     correction_state: str
+    finality_status: str
+    observation_time_status: str
 
 
 @dataclass(frozen=True)
@@ -152,8 +159,11 @@ class AsOfSelectionService:
         *,
         prediction_cutoff: datetime,
         prediction_mode: str | PredictionMode,
+        include_target_result: bool = False,
     ) -> AsOfSelection:
         mode = validate_prediction_mode(prediction_mode)
+        if include_target_result and mode is not PredictionMode.RETROSPECTIVE_RESEARCH:
+            raise ValueError("target result selection requires RETROSPECTIVE_RESEARCH mode")
         if isinstance(target_match, UUID):
             target = self.data_source.get_match(target_match)
             if target is None:
@@ -174,7 +184,8 @@ class AsOfSelectionService:
         issues: list[AsOfIssue] = []
         source_decisions: dict[UUID, tuple[bool, str, str, datetime | None]] = {}
         source_by_id: dict[UUID, SourceRecord] = {}
-        revision_evidence_by_id = {}
+        revision_evidence_by_id: dict[UUID, Any] = {}
+        invalid_revision_evidence_by_id: dict[UUID, str] = {}
 
         for record, match in source_rows:
             if record.source_record_id in source_by_id:
@@ -195,6 +206,7 @@ class AsOfSelectionService:
                 )
             except ValueError as error:
                 revision_evidence_by_id[record.source_record_id] = None
+                invalid_revision_evidence_by_id[record.source_record_id] = str(error)
                 issues.append(AsOfIssue(
                     "invalid_source_revision_evidence",
                     str(error),
@@ -224,7 +236,16 @@ class AsOfSelectionService:
                 else:
                     source_decisions[record.source_record_id] = (True, "unknown", "", None)
                     selected_sources.append(
-                        self._selected_source_record(record, match.match_id, "unknown", None, snapshot_id, snapshot_sha256)
+                        self._selected_source_record(
+                            record,
+                            match.match_id,
+                            "unknown",
+                            None,
+                            snapshot_id,
+                            snapshot_sha256,
+                            revision_evidence_by_id[record.source_record_id],
+                            invalid_revision_evidence_by_id.get(record.source_record_id),
+                        )
                     )
                     issues.append(AsOfIssue(
                         "retrospective_unknown_availability",
@@ -242,7 +263,16 @@ class AsOfSelectionService:
 
             source_decisions[record.source_record_id] = (True, "verified", "", available_at)
             selected_sources.append(
-                self._selected_source_record(record, match.match_id, "verified", available_at, snapshot_id, snapshot_sha256)
+                self._selected_source_record(
+                    record,
+                    match.match_id,
+                    "verified",
+                    available_at,
+                    snapshot_id,
+                    snapshot_sha256,
+                    revision_evidence_by_id[record.source_record_id],
+                    invalid_revision_evidence_by_id.get(record.source_record_id),
+                )
             )
 
         self._resolve_source_revision_groups(
@@ -288,9 +318,13 @@ class AsOfSelectionService:
             ))
 
         eligible_prior_metadata: dict[UUID, ResolvedMatchMetadata] = {}
-        eligible_source_ids = set()
+        eligible_source_ids: set[UUID] = set()
         for match_id, metadata in metadata_by_match.items():
             if match_id == target_match_id:
+                if include_target_result:
+                    eligible_source_ids.update(
+                        record.source_record_id for record, _ in metadata_candidates[match_id]
+                    )
                 continue
             historical_event_time = metadata.event_time
             if historical_event_time is None:
@@ -329,6 +363,7 @@ class AsOfSelectionService:
         observation_rows = sorted(observation_rows, key=self._observation_row_key)
         all_observations: dict[UUID, tuple[ResultObservation, Match, datetime]] = {}
         excluded_observations: list[AsOfExclusion] = []
+        observation_time_status_by_id: dict[UUID, str] = {}
         visible_observations: dict[
             UUID, tuple[ResultObservation, Match, datetime, str]
         ] = {}
@@ -340,10 +375,54 @@ class AsOfSelectionService:
                 )
             observed_at = validate_timezone_aware_utc(observation.observed_at, "observed_at")
             all_observations[observation.result_observation_id] = (observation, match, observed_at)
-            metadata = eligible_prior_metadata.get(match.match_id)
+            try:
+                observation_time_status = validate_observation_time_evidence(
+                    observation.result_data,
+                    observed_at,
+                )
+            except ValueError as error:
+                excluded_observations.append(AsOfExclusion(
+                    "result_observation", observation.result_observation_id, match.match_id,
+                    "invalid_observation_time_evidence",
+                ))
+                issues.append(AsOfIssue(
+                    "invalid_observation_time_evidence",
+                    str(error),
+                    match.match_id,
+                    observation_id=observation.result_observation_id,
+                    source_record_id=observation.source_record_id,
+                ))
+                continue
+            observation_time_status_by_id[observation.result_observation_id] = observation_time_status
+            if observation_time_status == "unknown":
+                if mode is PredictionMode.STRICT_PRE_MATCH:
+                    excluded_observations.append(AsOfExclusion(
+                        "result_observation", observation.result_observation_id, match.match_id,
+                        "observation_time_unverified",
+                    ))
+                    issues.append(AsOfIssue(
+                        "observation_time_unverified",
+                        "Strict pre-match features require an application-recorded observation time.",
+                        match.match_id,
+                        observation_id=observation.result_observation_id,
+                        source_record_id=observation.source_record_id,
+                    ))
+                    continue
+                issues.append(AsOfIssue(
+                    "retrospective_observation_time_unverified",
+                    "Selected in RETROSPECTIVE_RESEARCH with observation time unverified.",
+                    match.match_id,
+                    observation_id=observation.result_observation_id,
+                    source_record_id=observation.source_record_id,
+                ))
+            metadata = (
+                target_metadata
+                if include_target_result and match.match_id == target_match_id
+                else eligible_prior_metadata.get(match.match_id)
+            )
             event_time = metadata.event_time if metadata is not None else None
 
-            if match.match_id == target_match_id:
+            if match.match_id == target_match_id and not include_target_result:
                 excluded_observations.append(AsOfExclusion(
                     "result_observation", observation.result_observation_id, match.match_id,
                     "target_match_result_excluded",
@@ -367,10 +446,36 @@ class AsOfSelectionService:
                     match.match_id,
                     observation_id=observation.result_observation_id,
                 ))
-            elif event_time >= target_event_time:
+            elif (
+                target_event_time is not None
+                and event_time >= target_event_time
+                and not (include_target_result and match.match_id == target_match_id)
+            ):
                 excluded_observations.append(AsOfExclusion(
                     "result_observation", observation.result_observation_id, match.match_id,
                     "event_not_strictly_prior_to_target",
+                ))
+            elif event_time >= cutoff_utc:
+                excluded_observations.append(AsOfExclusion(
+                    "result_observation", observation.result_observation_id, match.match_id,
+                    "prior_event_not_before_prediction_cutoff",
+                ))
+                issues.append(AsOfIssue(
+                    "prior_event_not_before_prediction_cutoff",
+                    "Prior match event time must precede the prediction cutoff.",
+                    match.match_id,
+                    observation_id=observation.result_observation_id,
+                ))
+            elif observed_at < event_time:
+                excluded_observations.append(AsOfExclusion(
+                    "result_observation", observation.result_observation_id, match.match_id,
+                    "observation_recorded_before_event",
+                ))
+                issues.append(AsOfIssue(
+                    "invalid_result_observation_time",
+                    "Result observation time precedes the source-derived scheduled event time.",
+                    match.match_id,
+                    observation_id=observation.result_observation_id,
                 ))
             elif observed_at > cutoff_utc:
                 excluded_observations.append(AsOfExclusion(
@@ -407,7 +512,7 @@ class AsOfSelectionService:
                 raise AsOfSelectionError(
                     f"observation {observation_id} references missing superseded observation {parent_id}"
                 )
-            parent, parent_match, parent_observed_at = parent_entry
+            _, parent_match, parent_observed_at = parent_entry
             if parent_match.match_id != match.match_id:
                 raise AsOfSelectionError(
                     f"observation {observation_id} supersedes an observation from another match"
@@ -437,7 +542,11 @@ class AsOfSelectionService:
         leaf_ids = set(visible_observations) - set(children_by_parent)
         active_by_match: dict[UUID, list[SelectedResultObservation]] = defaultdict(list)
         for observation_id, (observation, match, observed_at, availability_status) in visible_observations.items():
-            metadata = eligible_prior_metadata[match.match_id]
+            metadata = (
+                target_metadata
+                if include_target_result and match.match_id == target_match_id
+                else eligible_prior_metadata[match.match_id]
+            )
             event_time = metadata.event_time
             if observation_id not in leaf_ids:
                 child_id = children_by_parent[observation_id][0]
@@ -492,6 +601,61 @@ class AsOfSelectionService:
                     ))
                     continue
 
+            source_record = (
+                source_by_id.get(observation.source_record_id)
+                if observation.source_record_id is not None else None
+            )
+            try:
+                finality = validate_observation_finality(observation.result_data, source_record)
+            except ValueError as error:
+                excluded_observations.append(AsOfExclusion(
+                    "result_observation", observation_id, match.match_id,
+                    "invalid_result_finality_evidence",
+                ))
+                issues.append(AsOfIssue(
+                    "invalid_result_finality_evidence",
+                    str(error),
+                    match.match_id,
+                    observation_id=observation_id,
+                    source_record_id=observation.source_record_id,
+                ))
+                continue
+            finality_status = finality["status"]
+            if finality_status == "non_final":
+                excluded_observations.append(AsOfExclusion(
+                    "result_observation", observation_id, match.match_id,
+                    "result_observation_not_final",
+                ))
+                issues.append(AsOfIssue(
+                    "non_final_result_observation",
+                    "Interim or otherwise non-final result evidence cannot enter historical features.",
+                    match.match_id,
+                    observation_id=observation_id,
+                    source_record_id=observation.source_record_id,
+                ))
+                continue
+            if finality_status == "unknown":
+                if mode is PredictionMode.STRICT_PRE_MATCH:
+                    excluded_observations.append(AsOfExclusion(
+                        "result_observation", observation_id, match.match_id,
+                        "result_finality_unknown",
+                    ))
+                    issues.append(AsOfIssue(
+                        "result_finality_unknown",
+                        "Strict pre-match features require explicit final-result evidence.",
+                        match.match_id,
+                        observation_id=observation_id,
+                        source_record_id=observation.source_record_id,
+                    ))
+                    continue
+                issues.append(AsOfIssue(
+                    "retrospective_result_finality_unknown",
+                    "Selected in RETROSPECTIVE_RESEARCH with finality unknown; not strict eligible.",
+                    match.match_id,
+                    observation_id=observation_id,
+                    source_record_id=observation.source_record_id,
+                ))
+
             selected_observation = SelectedResultObservation(
                 result_observation_id=observation_id,
                 match_id=match.match_id,
@@ -505,13 +669,26 @@ class AsOfSelectionService:
                 supersedes_observation_id=observation.supersedes_observation_id,
                 availability_status=availability_status,
                 correction_state=("resolved" if observation.observation_status == "resolved" else "observed"),
+                finality_status=finality_status,
+                observation_time_status=observation_time_status_by_id[observation_id],
             )
             active_by_match[match.match_id].append(selected_observation)
 
-        selected_observations = []
+        selected_observations: list[SelectedResultObservation] = []
         for match_id, rows in active_by_match.items():
             rows.sort(key=lambda row: (row.observed_at, str(row.result_observation_id)))
-            payloads = {json.dumps(row.result_data, sort_keys=True, separators=(",", ":")) for row in rows}
+            payloads = {
+                json.dumps(
+                    {
+                        key: value
+                        for key, value in row.result_data.items()
+                        if key != "result_finality"
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                for row in rows
+            }
             if len(rows) > 1 and len(payloads) > 1:
                 issues.append(AsOfIssue(
                     "conflicting_active_results",
@@ -524,7 +701,7 @@ class AsOfSelectionService:
         selected_observations.sort(
             key=lambda row: (row.observed_at, str(row.match_id), str(row.result_observation_id))
         )
-        used_prior_match_ids = {row.match_id for row in selected_observations}
+        used_prior_match_ids: set[UUID] = {row.match_id for row in selected_observations}
         prior_match_metadata = tuple(
             metadata
             for metadata in prior_match_metadata
@@ -543,6 +720,20 @@ class AsOfSelectionService:
             unresolved_issues=tuple(sorted(issues, key=self._issue_key)),
         )
 
+    def select_target_result(
+        self,
+        target_match: Match | UUID,
+        *,
+        label_cutoff: datetime,
+    ) -> AsOfSelection:
+        """Select a target's result evidence at a separate, later label cutoff."""
+        return self.select(
+            target_match,
+            prediction_cutoff=label_cutoff,
+            prediction_mode=PredictionMode.RETROSPECTIVE_RESEARCH,
+            include_target_result=True,
+        )
+
     @staticmethod
     def _raw_reference(record: SourceRecord) -> dict[str, Any]:
         value = record.raw_reference
@@ -550,10 +741,12 @@ class AsOfSelectionService:
             return value
         if isinstance(value, str):
             try:
-                parsed = json.loads(value)
+                parsed: Any = json.loads(value)
             except (TypeError, ValueError):
                 return {}
-            return parsed if isinstance(parsed, dict) else {}
+            if is_evidence_dict(parsed):
+                return parsed
+            return {}
         return {}
 
     def _availability(self, record: SourceRecord) -> tuple[datetime | None, str | None, str | None]:
@@ -658,7 +851,7 @@ class AsOfSelectionService:
                 continue
 
             children_by_parent: dict[str, list[str]] = defaultdict(list)
-            roots = []
+            roots: list[str] = []
             invalid_edge = False
             for record, match, evidence in entries:
                 parent_identity = evidence.supersedes_snapshot_row_identity
@@ -687,8 +880,8 @@ class AsOfSelectionService:
                 ))
                 continue
 
-            ordered_identities = []
-            current_identity = roots[0]
+            ordered_identities: list[str] = []
+            current_identity: str = roots[0]
             while current_identity not in ordered_identities:
                 ordered_identities.append(current_identity)
                 children = children_by_parent.get(current_identity, [])
@@ -746,6 +939,8 @@ class AsOfSelectionService:
         available_at: datetime | None,
         snapshot_id: str | None,
         snapshot_sha256: str | None,
+        revision_evidence: Any | None,
+        revision_validation_error: str | None,
     ) -> SelectedSourceRecord:
         return SelectedSourceRecord(
             source_record_id=record.source_record_id,
@@ -766,6 +961,36 @@ class AsOfSelectionService:
             source_available_ref=record.source_available_ref,
             source_snapshot_id=snapshot_id,
             source_snapshot_sha256=snapshot_sha256,
+            revision_evidence={
+                "validation_status": (
+                    "invalid" if revision_validation_error else
+                    "validated" if revision_evidence is not None else "unavailable"
+                ),
+                "provider_logical_record_id": (
+                    revision_evidence.provider_logical_record_id
+                    if revision_evidence is not None else None
+                ),
+                "provider_logical_record_status": (
+                    revision_evidence.logical_identity_status
+                    if revision_evidence is not None else "unavailable"
+                ),
+                "ordering_status": (
+                    revision_evidence.ordering_status
+                    if revision_evidence is not None else "unavailable"
+                ),
+                "supersedes_snapshot_row_identity": (
+                    revision_evidence.supersedes_snapshot_row_identity
+                    if revision_evidence is not None else None
+                ),
+                "update_contract": (
+                    revision_evidence.update_contract if revision_evidence is not None else None
+                ),
+                "ordering_evidence_ref": (
+                    revision_evidence.ordering_evidence_ref
+                    if revision_evidence is not None else None
+                ),
+                "validation_error": revision_validation_error,
+            },
         )
 
     @staticmethod

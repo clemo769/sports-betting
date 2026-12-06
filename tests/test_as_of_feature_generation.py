@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
@@ -8,9 +9,16 @@ import pytest
 from src.db.as_of import AsOfSelectionService
 from src.db.match_metadata import source_record_metadata
 from src.db.models import Match, ResultObservation, SourceRecord
+from src.db.result_finality import capture_observation_time, derive_provider_result_finality
 from src.features.feature_builder import build_as_of_features
+from src.features.training_data import build_as_of_training_dataset, validate_training_dataset
+from src.models.train_baseline import (
+    load_strict_training_dataset,
+    prepare_training_data,
+    verify_strict_training_dataset,
+)
 from src.normalization.team_aliases import team_identity_evidence
-from src.source_evidence import build_source_row_evidence
+from src.source_evidence import build_source_row_evidence, canonical_content_sha256
 from src.temporal import PredictionMode
 
 
@@ -59,16 +67,18 @@ def make_source_record(
     source_record_id = source_record_id or uuid4()
     source_id = source_id or str(uuid4())
     raw_row = {
-        "date": match.event_time.date().isoformat(),
-        "time": match.event_time.strftime("%H:%M"),
-        "home_team": match.home_team,
-        "away_team": match.away_team,
+        "Date": match.event_time.date().isoformat(),
+        "Time": match.event_time.strftime("%H:%M"),
+        "HomeTeam": match.home_team,
+        "AwayTeam": match.away_team,
+        "FTHG": "1",
+        "FTAG": "0",
         "venue_name": "Test Ground",
         "venue_country": "England",
         "venue_timezone": "UTC",
     }
     evidence = build_source_row_evidence(
-        source="test-provider",
+        source="football-data.co.uk",
         legacy_source_id=source_id,
         snapshot_id=f"test-snapshot-{source_record_id}",
         snapshot_sha256="a" * 64,
@@ -90,8 +100,8 @@ def make_source_record(
     raw_reference = json.dumps({
         "source_snapshot_id": f"test-snapshot-{source_record_id}",
         "source_snapshot_sha256": "a" * 64,
-        "source_event_date_raw": raw_row["date"],
-        "source_event_time_raw": raw_row["time"],
+        "source_event_date_raw": raw_row["Date"],
+        "source_event_time_raw": raw_row["Time"],
         "venue_name": "Test Ground",
         "venue_country": "England",
         "venue_timezone": "UTC",
@@ -100,7 +110,7 @@ def make_source_record(
     }, sort_keys=True)
     return SourceRecord(
         source_record_id=source_record_id,
-        source="test-provider",
+        source="football-data.co.uk",
         source_id=source_id,
         source_revision=1,
         match_id=match.match_id,
@@ -113,11 +123,28 @@ def make_source_record(
 
 
 def make_observation(match, source_record, home_goals, away_goals, *, observed_at=CUTOFF - timedelta(minutes=1), supersedes=None, status="observed"):
+    if source_record is not None and source_record.raw_reference is not None:
+        reference = json.loads(source_record.raw_reference)
+        evidence = reference["source_row_evidence"]
+        raw_row = evidence["row"]["raw_content"]
+        raw_row["FTHG"] = str(home_goals)
+        raw_row["FTAG"] = str(away_goals)
+        evidence["row"]["content_sha256"] = canonical_content_sha256(raw_row)
+        source_record.raw_reference = json.dumps(reference, sort_keys=True)
+    result_data = {"home_goals": home_goals, "away_goals": away_goals}
+    result_data["observation_time_evidence"] = capture_observation_time(observed_at)
+    if source_record is not None:
+        result_data["result_finality"] = derive_provider_result_finality(
+            source=source_record.source,
+            source_record_id=source_record.source_record_id,
+            raw_reference=source_record.raw_reference,
+            result_data=result_data,
+        )
     return ResultObservation(
         result_observation_id=uuid4(),
         match_id=match.match_id,
         source_record_id=source_record.source_record_id if source_record else None,
-        result_data={"home_goals": home_goals, "away_goals": away_goals},
+        result_data=result_data,
         observed_at=observed_at,
         observation_status=status,
         supersedes_observation_id=supersedes,
@@ -141,7 +168,7 @@ def mark_unordered_logical_revision(source_record, logical_id, snapshot_label):
         source_file_path=None,
         filename="provider-data.csv",
         row_locator={"type": "row", "value": snapshot_label},
-        raw_row_content={"legacy_source_id": source_record.source_id},
+        raw_row_content=prior_evidence["row"]["raw_content"],
         availability={"status": "verified", "basis": "verified_access"},
         logical_identity_unavailable_reason="provider identity not supplied",
         adapter_enrichment=prior_evidence.get("adapter_enrichment"),
@@ -193,6 +220,239 @@ def generate(targets, source_rows, observation_rows, cutoffs, mode=PredictionMod
         schema_version="feature-schema-v1",
         feature_generation_version="test-build",
     ).set_index("match_id")
+
+
+def training_fixture(include_target_label=True):
+    target = make_match("Arsenal", "Chelsea", TARGET_EVENT, status="scheduled")
+    target.match_id = uuid5(NAMESPACE_URL, "training-fixture:target")
+    historical = make_match("Arsenal", "Burnley", HISTORY_EVENT)
+    historical.match_id = uuid5(NAMESPACE_URL, "training-fixture:history")
+    feature_target_source = make_source_record(
+        target,
+        available_at=CUTOFF,
+        source_id="training-fixture:target-schedule",
+        source_record_id=uuid5(NAMESPACE_URL, "training-fixture:target-schedule"),
+    )
+    historical_source = make_source_record(
+        historical,
+        available_at=CUTOFF - timedelta(days=1),
+        source_id="training-fixture:history-result",
+        source_record_id=uuid5(NAMESPACE_URL, "training-fixture:history-result"),
+    )
+    historical_observation = make_observation(
+        historical,
+        historical_source,
+        3,
+        0,
+        observed_at=CUTOFF - timedelta(days=1) + timedelta(hours=1),
+    )
+    historical_observation.result_observation_id = uuid5(
+        NAMESPACE_URL, "training-fixture:history-observation"
+    )
+    late_history_source = make_source_record(
+        historical,
+        available_at=CUTOFF + timedelta(minutes=1),
+        source_id="training-fixture:history-late-revision",
+        source_record_id=uuid5(NAMESPACE_URL, "training-fixture:history-late-revision"),
+    )
+    late_history_observation = make_observation(
+        historical,
+        late_history_source,
+        0,
+        3,
+        observed_at=CUTOFF + timedelta(minutes=2),
+        supersedes=historical_observation.result_observation_id,
+        status="resolved",
+    )
+    late_history_observation.result_observation_id = uuid5(
+        NAMESPACE_URL, "training-fixture:history-late-observation"
+    )
+    source_rows = [(feature_target_source, target), (historical_source, historical)]
+    source_rows.append((late_history_source, historical))
+    observations = [
+        (historical_observation, historical),
+        (late_history_observation, historical),
+    ]
+    label_cutoff = TARGET_EVENT + timedelta(hours=4)
+    if include_target_label:
+        label_source = make_source_record(
+            target,
+            available_at=label_cutoff - timedelta(hours=1),
+            source_id="training-fixture:target-label",
+            source_record_id=uuid5(NAMESPACE_URL, "training-fixture:target-label"),
+        )
+        label_observation = make_observation(
+            target,
+            label_source,
+            2,
+            1,
+            observed_at=label_cutoff - timedelta(minutes=30),
+        )
+        label_observation.result_observation_id = uuid5(
+            NAMESPACE_URL, "training-fixture:target-observation"
+        )
+        source_rows.append((label_source, target))
+        observations.append((label_observation, target))
+    selector = AsOfSelectionService(
+        FakeAsOfRepository([target], source_rows, observations)
+    )
+    dataset = build_as_of_training_dataset(
+        [target],
+        as_of_selector=selector,
+        prediction_cutoffs={str(target.match_id): CUTOFF},
+        label_cutoff=label_cutoff,
+        feature_version="elo-form-v1",
+        schema_version="feature-schema-v1",
+        feature_generation_version="test-build",
+    )
+    return dataset
+
+
+def test_training_dataset_requires_and_preserves_feature_and_label_evidence(tmp_path):
+    dataset = training_fixture()
+    dataset_path = tmp_path / "training-dataset.parquet"
+    dataset.to_parquet(dataset_path, index=False)
+    row = prepare_training_data(dataset_path).iloc[0]
+    label_evidence = json.loads(row["label_evidence_json"])
+
+    assert row["prediction_mode"] == "STRICT_PRE_MATCH"
+    assert row["prediction_cutoff"] == CUTOFF.isoformat()
+    assert row["scheduled_event_time"] == TARGET_EVENT.isoformat()
+    assert row["label_value"] == 1
+    assert label_evidence["result_observations"][0]["finality_status"] == "final"
+    assert label_evidence["result_observations"][0]["observation_time_status"] == "verified"
+    assert label_evidence["result_observations"][0]["source_evidence"]["availability_status"] == "verified"
+    feature_reference = json.loads(row["source_data_reference_json"])
+    assert feature_reference["source_record_ids"] == [
+        str(uuid5(NAMESPACE_URL, "training-fixture:history-result"))
+    ]
+    assert str(uuid5(NAMESPACE_URL, "training-fixture:history-late-revision")) not in (
+        feature_reference["source_record_ids"]
+    )
+
+
+def test_changed_training_feature_invalidates_the_example_identity():
+    dataset = training_fixture()
+    dataset.loc[0, "home_elo"] += 1.0
+
+    with pytest.raises(ValueError, match="training evidence hash mismatch"):
+        validate_training_dataset(dataset)
+
+
+@pytest.mark.parametrize("invalid", [None, "not-an-object", 3])
+def test_training_rejects_malformed_prior_metadata(invalid):
+    dataset = training_fixture()
+    reference = json.loads(dataset.loc[0, "source_data_reference_json"])
+    reference["prior_match_metadata"] = [invalid]
+    dataset.loc[0, "source_data_reference_json"] = json.dumps(reference)
+
+    with pytest.raises(ValueError, match="prior metadata is unresolved or unverified"):
+        validate_training_dataset(dataset)
+
+
+@pytest.mark.parametrize("invalid", [None, 42, []])
+def test_training_rejects_non_string_label_evidence_ids(invalid):
+    dataset = training_fixture()
+    evidence = json.loads(dataset.loc[0, "label_evidence_json"])
+    evidence["result_observations"][0]["source_record_id"] = invalid
+    dataset.loc[0, "label_evidence_json"] = json.dumps(evidence)
+
+    with pytest.raises(ValueError, match="invalid result/source UUID evidence"):
+        validate_training_dataset(dataset)
+
+
+def test_equivalent_training_dataset_construction_is_deterministic():
+    first = training_fixture()
+    second = training_fixture()
+
+    assert first["training_example_sha256"].tolist() == second["training_example_sha256"].tolist()
+    assert first["label_evidence_json"].tolist() == second["label_evidence_json"].tolist()
+
+
+def test_training_loader_hashes_consumed_bytes_and_detects_replacement(tmp_path):
+    dataset_path = tmp_path / "training-dataset.parquet"
+    training_fixture().to_parquet(dataset_path, index=False)
+
+    dataset, consumed_sha256, consumed_bytes = load_strict_training_dataset(dataset_path)
+
+    assert len(dataset) == 1
+    assert hashlib.sha256(consumed_bytes).hexdigest() == consumed_sha256
+    verify_strict_training_dataset(dataset_path, consumed_sha256)
+    dataset_path.write_bytes(b"replaced after the snapshot was read")
+    with pytest.raises(ValueError, match="changed after it was consumed"):
+        verify_strict_training_dataset(dataset_path, consumed_sha256)
+
+
+def test_strict_training_rejects_missing_feature_provenance():
+    dataset = training_fixture().drop(columns=["source_data_reference_json"])
+
+    with pytest.raises(ValueError, match="missing columns: source_data_reference_json"):
+        validate_training_dataset(dataset)
+
+
+def test_training_dataset_rejects_target_without_eligible_label_evidence():
+    target = make_match("Arsenal", "Chelsea", TARGET_EVENT, status="scheduled")
+    target_source = make_source_record(target, available_at=CUTOFF)
+    selector = AsOfSelectionService(
+        FakeAsOfRepository([target], [(target_source, target)], [])
+    )
+
+    with pytest.raises(ValueError, match="no eligible result observation"):
+        build_as_of_training_dataset(
+            [target],
+            as_of_selector=selector,
+            prediction_cutoffs={str(target.match_id): CUTOFF},
+            label_cutoff=TARGET_EVENT + timedelta(hours=4),
+            feature_version="elo-form-v1",
+            schema_version="feature-schema-v1",
+            feature_generation_version="test-build",
+        )
+
+
+def test_training_dataset_rejects_target_label_with_unknown_finality():
+    target = make_match("Arsenal", "Chelsea", TARGET_EVENT, status="scheduled")
+    target_source = make_source_record(target, available_at=CUTOFF)
+    label_cutoff = TARGET_EVENT + timedelta(hours=4)
+    label_source = make_source_record(
+        target,
+        source_id="training-fixture:unsupported-label",
+        source_record_id=uuid5(NAMESPACE_URL, "training-fixture:unsupported-label"),
+        available_at=label_cutoff - timedelta(hours=1),
+    )
+    label_observation = make_observation(
+        target,
+        label_source,
+        2,
+        1,
+        observed_at=label_cutoff - timedelta(minutes=30),
+    )
+    label_reference = json.loads(label_source.raw_reference)
+    label_reference.pop("source_row_evidence")
+    label_source.raw_reference = json.dumps(label_reference, sort_keys=True)
+    label_observation.result_data["result_finality"] = derive_provider_result_finality(
+        source=label_source.source,
+        source_record_id=label_source.source_record_id,
+        raw_reference=label_source.raw_reference,
+        result_data=label_observation.result_data,
+    )
+    selector = AsOfSelectionService(
+        FakeAsOfRepository(
+            [target],
+            [(target_source, target), (label_source, target)],
+            [(label_observation, target)],
+        )
+    )
+
+    with pytest.raises(ValueError, match="unresolved issues: retrospective_result_finality_unknown"):
+        build_as_of_training_dataset(
+            [target],
+            as_of_selector=selector,
+            prediction_cutoffs={str(target.match_id): CUTOFF},
+            label_cutoff=label_cutoff,
+            feature_version="elo-form-v1",
+            schema_version="feature-schema-v1",
+            feature_generation_version="test-build",
+        )
 
 
 def test_strict_features_exclude_unknown_availability_and_research_marks_it():
@@ -576,6 +836,9 @@ def test_as_of_feature_output_is_deterministic_and_preserves_feature_definition(
     assert first.loc[str(target.match_id)].to_dict() == second.loc[str(target.match_id)].to_dict()
     assert first.loc[str(target.match_id), "feature_version"] == "elo-form-v1"
     assert first.loc[str(target.match_id), "schema_version"] == "feature-schema-v1"
+    finality_evidence = json.loads(first.loc[str(target.match_id), "result_finality_evidence_json"])
+    assert finality_evidence[0]["finality_status"] == "final"
+    assert finality_evidence[0]["observation_time_status"] == "verified"
 
 
 def test_retrospective_and_strict_feature_rows_are_distinguishable():

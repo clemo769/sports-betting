@@ -1,11 +1,13 @@
+from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from src.db.models import (
-    FeatureSet,
     Match,
+    ActiveModel,
+    ModelEvaluation,
     ModelVersion,
     Prediction,
     ResultObservation,
@@ -25,8 +27,8 @@ class MatchRepository:
         *,
         league: str | None = None,
         season: str | None = None,
-        event_from=None,
-        event_to=None,
+        event_from: datetime | None = None,
+        event_to: datetime | None = None,
         status: str | None = None,
         limit: int = 100,
         offset: int = 0,
@@ -105,8 +107,8 @@ class PredictionRepository:
         match_id: UUID | None = None,
         model_id: UUID | None = None,
         feature_version: str | None = None,
-        event_from=None,
-        event_to=None,
+        event_from: datetime | None = None,
+        event_to: datetime | None = None,
         status: str | None = None,
         limit: int = 100,
         offset: int = 0,
@@ -161,3 +163,41 @@ class ModelRepository:
         if status is not None:
             statement = statement.where(ModelVersion.evaluation_status == status)
         return list(self.session.scalars(statement.limit(limit).offset(offset)))
+
+
+class ModelEvaluationRepository:
+    def __init__(self, session: Session):
+        self.session = session
+
+    def get(self, evaluation_id: UUID) -> ModelEvaluation | None:
+        return self.session.get(ModelEvaluation, evaluation_id)
+
+    def list(
+        self,
+        *,
+        model_id: UUID,
+        model_version: str,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[ModelEvaluation]:
+        if limit < 1 or limit > 500:
+            raise ValueError("limit must be between 1 and 500")
+        if offset < 0:
+            raise ValueError("offset must be non-negative")
+        statement = (
+            select(ModelEvaluation)
+            .where(
+                ModelEvaluation.model_id == model_id,
+                ModelEvaluation.model_version == model_version,
+            )
+            .order_by(ModelEvaluation.created_at.desc(), ModelEvaluation.evaluation_id)
+        )
+        return list(self.session.scalars(statement.limit(limit).offset(offset)))
+
+
+class ActiveModelRepository:
+    def __init__(self, session: Session):
+        self.session = session
+
+    def get(self, model_id: UUID) -> ActiveModel | None:
+        return self.session.get(ActiveModel, model_id)

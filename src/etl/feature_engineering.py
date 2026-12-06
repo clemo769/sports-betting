@@ -3,7 +3,6 @@
 This file contains placeholder functions to compute team Elo and build a
 feature vector from events. These are minimal and should be extended.
 """
-import math
 from typing import Dict, Any
 
 
@@ -17,12 +16,12 @@ def compute_team_elo(rating_a: float, rating_b: float, score_a: float, k: float 
     return new_a
 
 
-def build_basic_features(match_meta: Dict[str, Any], events: list) -> Dict[str, Any]:
+def build_basic_features(match_meta: Dict[str, Any], events: list[Dict[str, Any]]) -> Dict[str, Any]:
     """Construct a minimal feature dict for a match using metadata and events.
 
     Returns a flat dict of features.
     """
-    features = {}
+    features: Dict[str, Any] = {}
     features["home_team_id"] = match_meta.get("home_team_id")
     features["away_team_id"] = match_meta.get("away_team_id")
     features["home_goals_so_far"] = 0

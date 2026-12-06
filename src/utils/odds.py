@@ -1,7 +1,9 @@
 """Odds conversion utilities."""
 import math
+from collections.abc import Iterable
+from typing import Any
 
-def implied_prob(odds):
+def implied_prob(odds: Any) -> float | None:
     try:
         o = float(odds)
         if o <= 0 or math.isinf(o) or math.isnan(o):
@@ -10,7 +12,7 @@ def implied_prob(odds):
     except Exception:
         return None
 
-def normalize_implied_probs(probs):
+def normalize_implied_probs(probs: Iterable[float | None]) -> list[float | None]:
     """Normalize implied probabilities to remove overround.
 
     Input: iterable of implied probs (floats or None)

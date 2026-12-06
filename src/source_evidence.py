@@ -3,10 +3,18 @@
 import hashlib
 import json
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeGuard
 
 
 SOURCE_ROW_EVIDENCE_VERSION = "source-row-evidence-v1"
+
+
+def is_evidence_dict(value: object) -> TypeGuard[dict[Any, Any]]:
+    return isinstance(value, dict)
+
+
+def is_evidence_list(value: object) -> TypeGuard[list[Any]]:
+    return isinstance(value, list)
 
 
 @dataclass(frozen=True)
@@ -37,13 +45,13 @@ def canonical_content_sha256(value: Any) -> str:
 def _snapshot_row_identity(
     *,
     source: str,
-    snapshot_id: str,
-    snapshot_sha256: str,
+    snapshot_id: str | None,
+    snapshot_sha256: str | None,
     source_file_path: str | None,
     filename: str | None,
     row_locator: dict[str, Any],
 ) -> str:
-    identity = {
+    identity: dict[str, Any] = {
         "schema_version": SOURCE_ROW_EVIDENCE_VERSION,
         "source": source,
         "snapshot_id": snapshot_id,
@@ -126,12 +134,12 @@ def persisted_snapshot_row_id(
         reference = json.loads(raw_reference)
     except (TypeError, ValueError):
         return legacy_source_id
-    if not isinstance(reference, dict):
+    if not is_evidence_dict(reference):
         return legacy_source_id
     evidence = reference.get("source_row_evidence")
     if evidence is None:
         return legacy_source_id
-    if not isinstance(evidence, dict) or evidence.get("schema_version") != SOURCE_ROW_EVIDENCE_VERSION:
+    if not is_evidence_dict(evidence) or evidence.get("schema_version") != SOURCE_ROW_EVIDENCE_VERSION:
         raise ValueError("unsupported source_row_evidence schema")
 
     expected_id = _validated_snapshot_row_identity(
@@ -164,12 +172,12 @@ def read_source_revision_evidence(
             return None
     else:
         return None
-    if not isinstance(reference, dict):
+    if not is_evidence_dict(reference):
         return None
     evidence = reference.get("source_row_evidence")
     if evidence is None:
         return None
-    if not isinstance(evidence, dict) or evidence.get("schema_version") != SOURCE_ROW_EVIDENCE_VERSION:
+    if not is_evidence_dict(evidence) or evidence.get("schema_version") != SOURCE_ROW_EVIDENCE_VERSION:
         raise ValueError("unsupported source_row_evidence schema")
 
     snapshot_row_identity = _validated_snapshot_row_identity(
@@ -182,7 +190,7 @@ def read_source_revision_evidence(
     identity = evidence["identity"]
     logical_record_id, identity_status = _validated_logical_identity(identity)
     revision = evidence.get("revision")
-    if not isinstance(revision, dict):
+    if not is_evidence_dict(revision):
         raise ValueError("source_row_evidence revision must be an object")
 
     ordering_status = revision.get("ordering_status")
@@ -241,7 +249,7 @@ def _validated_snapshot_row_identity(
     snapshot = evidence.get("snapshot")
     row = evidence.get("row")
     identity = evidence.get("identity")
-    if not all(isinstance(value, dict) for value in (snapshot, row, identity)):
+    if not is_evidence_dict(snapshot) or not is_evidence_dict(row) or not is_evidence_dict(identity):
         raise ValueError("source_row_evidence is missing snapshot, row, or identity metadata")
     if evidence.get("source") != source or evidence.get("legacy_source_id") != legacy_source_id:
         raise ValueError("source_row_evidence does not match the source row identity")
@@ -250,7 +258,7 @@ def _validated_snapshot_row_identity(
 
     locator = row.get("locator")
     raw_content = row.get("raw_content")
-    if not isinstance(locator, dict):
+    if not is_evidence_dict(locator):
         raise ValueError("source_row_evidence row locator must be an object")
     if row.get("content_sha256") != canonical_content_sha256(raw_content):
         raise ValueError("source_row_evidence row content hash mismatch")
@@ -278,7 +286,7 @@ def _validated_logical_identity(identity: dict[str, Any]) -> tuple[str | None, s
     if status != "verified" or not isinstance(logical_record_id, str) or not logical_record_id.strip():
         raise ValueError("provider logical identity must be explicitly verified or unavailable")
     proof = identity.get("provider_logical_record_evidence")
-    if not isinstance(proof, dict):
+    if not is_evidence_dict(proof):
         raise ValueError("verified provider logical identity requires evidence")
     if any(not isinstance(proof.get(key), str) or not proof[key].strip() for key in ("basis", "reference")):
         raise ValueError("verified provider logical identity requires basis and reference evidence")
@@ -292,10 +300,10 @@ def legacy_source_id_from_reference(raw_reference: str | None) -> str | None:
         reference = json.loads(raw_reference)
     except (TypeError, ValueError):
         return None
-    if not isinstance(reference, dict):
+    if not is_evidence_dict(reference):
         return None
     evidence = reference.get("source_row_evidence")
-    if not isinstance(evidence, dict):
+    if not is_evidence_dict(evidence):
         return None
     legacy_source_id = evidence.get("legacy_source_id")
     return legacy_source_id if isinstance(legacy_source_id, str) else None

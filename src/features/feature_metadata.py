@@ -1,6 +1,6 @@
 """Lightweight feature metadata for the time-safe feature pipeline."""
 
-PREDICTION_CUTOFF_METADATA = {
+PREDICTION_CUTOFF_METADATA: dict[str, str | bool] = {
     "field": "prediction_cutoff",
     "representation": "match_id-keyed mapping resolved onto each feature row",
     "rule": "availability_time <= prediction_cutoff",
@@ -21,7 +21,7 @@ SOURCE_AVAILABILITY_METADATA = {
     },
 }
 
-FEATURES = [
+FEATURES: list[dict[str, str | bool]] = [
     {
         "name": "home_elo",
         "definition": "Pre-match Elo rating for home team (initialized at 1500).",

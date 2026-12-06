@@ -26,4 +26,6 @@ def test_team_identity_evidence_versions_suffix_based_alias_resolution():
     assert evidence["resolution_status"] == "mapped_with_versioned_aliases"
     assert evidence["resolution_rule"] == "unchanged_unmapped_name+strip_fc_suffix"
     assert evidence["mapping_version"] == "team-aliases-v1"
-    assert len(evidence["mapping_sha256"]) == 64
+    mapping_sha256 = evidence["mapping_sha256"]
+    assert mapping_sha256 is not None
+    assert len(mapping_sha256) == 64

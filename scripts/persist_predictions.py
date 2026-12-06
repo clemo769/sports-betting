@@ -1,6 +1,7 @@
 """Generate XGBoost predictions and persist them with explicit provenance."""
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -14,6 +15,9 @@ import xgboost as xgb
 from src.db.ingestion import persist_prediction_batch
 from src.db.models import ModelVersion
 from src.db.session import session_scope
+from src.features.temporal_contract import validate_prediction_mode, validate_timezone_aware_utc
+from src.models.artifact_storage import read_verified_bytes, resolve_local_artifact_uri
+from src.models.training_configuration import TrainingConfiguration
 
 
 FEATURE_COLUMNS = ("home_elo", "away_elo", "home_form_last3", "away_form_last3")
@@ -24,6 +28,27 @@ MANIFEST_FIELDS = (
     "snapshot_id",
     "source_record_ids",
 )
+
+
+def _resolve_local_artifact_uri(reference: str) -> Path:
+    return resolve_local_artifact_uri(reference)
+
+
+def _verified_training_configuration(model: ModelVersion) -> dict[str, Any]:
+    reference = model.configuration_reference
+    if not isinstance(reference, dict) or not isinstance(reference.get("configuration"), dict):
+        raise ValueError("registered model lacks a serialized training configuration")
+    configuration = reference["configuration"]
+    expected_hash = reference.get("configuration_sha256")
+    actual_hash = hashlib.sha256(
+        json.dumps(configuration, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
+    if expected_hash != actual_hash:
+        raise ValueError("registered model training configuration hash mismatch")
+    parsed = TrainingConfiguration.from_dict(configuration)
+    if list(parsed.feature_names) != list(FEATURE_COLUMNS):
+        raise ValueError("registered model feature ordering does not match the prediction writer")
+    return configuration
 
 
 def _load_manifest(path: Path, match_ids: set[str]) -> dict[str, dict[str, Any]]:
@@ -76,6 +101,16 @@ def persist_predictions(
 
     features = pd.read_parquet(features_path)
     required_columns = {"match_id", *FEATURE_COLUMNS}
+    required_columns.update({
+        "prediction_cutoff",
+        "prediction_mode",
+        "scheduled_event_time",
+        "source_record_ids_json",
+        "result_observation_ids_json",
+        "source_data_reference_json",
+        "feature_generation_version",
+        "schema_version",
+    })
     absent_columns = required_columns.difference(features.columns)
     if absent_columns:
         raise ValueError(f"feature file is missing columns: {', '.join(sorted(absent_columns))}")
@@ -92,6 +127,69 @@ def persist_predictions(
             raise ValueError(f"feature match_id {match_id!r} is not a UUID") from None
 
     manifest = _load_manifest(manifest_path, set(features["match_id"]))
+    feature_contracts = {}
+    for _, row in features.iterrows():
+        match_id = row["match_id"]
+        metadata = manifest[match_id]
+        try:
+            feature_cutoff = datetime.fromisoformat(
+                str(row["prediction_cutoff"]).replace("Z", "+00:00")
+            )
+            scheduled_event_time = datetime.fromisoformat(
+                str(row["scheduled_event_time"]).replace("Z", "+00:00")
+            )
+        except (TypeError, ValueError):
+            raise ValueError(f"feature row {match_id} has invalid temporal timestamps") from None
+        feature_cutoff = validate_timezone_aware_utc(feature_cutoff, "feature prediction_cutoff")
+        scheduled_event_time = validate_timezone_aware_utc(
+            scheduled_event_time, "feature scheduled_event_time"
+        )
+        mode = validate_prediction_mode(row["prediction_mode"])
+        if metadata["prediction_cutoff"].astimezone(timezone.utc) != feature_cutoff:
+            raise ValueError(f"manifest cutoff does not match feature row for {match_id}")
+        if metadata["feature_generation_version"] != row["feature_generation_version"]:
+            raise ValueError(f"manifest feature_generation_version does not match feature row for {match_id}")
+        if metadata["schema_version"] != row["schema_version"]:
+            raise ValueError(f"manifest schema_version does not match feature row for {match_id}")
+        if "prediction_mode" in metadata and validate_prediction_mode(metadata["prediction_mode"]) is not mode:
+            raise ValueError(f"manifest prediction_mode does not match feature row for {match_id}")
+        if "scheduled_event_time_at_cutoff" in metadata:
+            manifest_event_time = datetime.fromisoformat(
+                str(metadata["scheduled_event_time_at_cutoff"]).replace("Z", "+00:00")
+            )
+            if validate_timezone_aware_utc(manifest_event_time, "manifest scheduled_event_time") != scheduled_event_time:
+                raise ValueError(f"manifest scheduled event time does not match feature row for {match_id}")
+
+        try:
+            source_data_reference = json.loads(str(row["source_data_reference_json"]))
+            row_source_record_ids = json.loads(str(row["source_record_ids_json"]))
+            row_observation_ids = json.loads(str(row["result_observation_ids_json"]))
+        except (TypeError, ValueError):
+            raise ValueError(f"feature row {match_id} contains invalid evidence JSON") from None
+        if not isinstance(source_data_reference, dict):
+            raise ValueError(f"feature row {match_id} source_data_reference must be an object")
+        if source_data_reference.get("snapshot_id") != metadata["snapshot_id"]:
+            raise ValueError(f"manifest snapshot_id does not match feature evidence for {match_id}")
+        if source_data_reference.get("source_record_ids") != metadata["source_record_ids"]:
+            raise ValueError(f"manifest source_record_ids do not match feature evidence for {match_id}")
+        if source_data_reference.get("source_record_ids") != row_source_record_ids:
+            raise ValueError(f"feature source_record_ids_json does not match full evidence for {match_id}")
+        if source_data_reference.get("result_observation_ids") != row_observation_ids:
+            raise ValueError(f"feature result_observation_ids_json does not match full evidence for {match_id}")
+        if source_data_reference.get("prediction_mode") != mode.value:
+            raise ValueError(f"feature evidence prediction_mode does not match feature row for {match_id}")
+        if validate_timezone_aware_utc(
+            datetime.fromisoformat(str(source_data_reference.get("prediction_cutoff")).replace("Z", "+00:00")),
+            "source_data_reference prediction_cutoff",
+        ) != feature_cutoff:
+            raise ValueError(f"feature evidence prediction_cutoff does not match feature row for {match_id}")
+        if validate_timezone_aware_utc(
+            datetime.fromisoformat(str(source_data_reference.get("scheduled_event_time_at_cutoff")).replace("Z", "+00:00")),
+            "source_data_reference scheduled_event_time_at_cutoff",
+        ) != scheduled_event_time:
+            raise ValueError(f"feature evidence scheduled event time does not match feature row for {match_id}")
+        feature_contracts[match_id] = (source_data_reference, mode, scheduled_event_time, feature_cutoff)
+
     feature_values = features[list(FEATURE_COLUMNS)].apply(pd.to_numeric, errors="raise").fillna(0)
     if not np.isfinite(feature_values.to_numpy(dtype=float)).all():
         raise ValueError("feature values must be finite after missing values are filled with zero")
@@ -102,13 +200,24 @@ def persist_predictions(
             raise ValueError(f"registered model {model_id}/{model_version} does not exist")
         if registered_model.model_type != "xgboost":
             raise ValueError(f"model type {registered_model.model_type!r} is not supported")
-        artifact_path = Path(registered_model.artifact_reference)
+        if not registered_model.artifact_content_hash:
+            raise ValueError("registered model has no artifact hash")
+        configuration = _verified_training_configuration(registered_model)
+        schema_versions = registered_model.training_data_reference.get("schema_versions", [])
+        if (
+            not registered_model.feature_schema_version
+            or registered_model.feature_schema_version not in schema_versions
+            or set(features["schema_version"].astype(str)) != {registered_model.feature_schema_version}
+        ):
+            raise ValueError("feature file schema does not match the registered model schema")
+        artifact_path = _resolve_local_artifact_uri(registered_model.artifact_reference)
         if not artifact_path.is_file():
             raise FileNotFoundError(f"registered model artifact not found: {artifact_path}")
+        artifact_content = read_verified_bytes(artifact_path, registered_model.artifact_content_hash)
 
         booster = xgb.Booster()
-        booster.load_model(str(artifact_path))
-        model_configuration = registered_model.configuration_reference or {}
+        booster.load_model(bytearray(artifact_content))
+        model_configuration = configuration["hyperparameters"]
         best_iteration = model_configuration.get("best_iteration")
         if best_iteration is None:
             iteration_range = (0, 0)
@@ -130,13 +239,10 @@ def persist_predictions(
                 raise ValueError("model returned a probability outside [0, 1]")
             match_id = UUID(row["match_id"])
             metadata = manifest[row["match_id"]]
+            source_data_reference, prediction_mode, scheduled_event_time, prediction_cutoff = feature_contracts[
+                row["match_id"]
+            ]
             predicts_over = probability_over >= decision_threshold
-            source_data_reference = {
-                "snapshot_id": metadata["snapshot_id"],
-                "source_record_ids": metadata["source_record_ids"],
-            }
-            if metadata.get("content_hash") is not None:
-                source_data_reference["content_hash"] = metadata["content_hash"]
             payload = {
                 column: None if pd.isna(value) else float(value)
                 for column, value in zip(FEATURE_COLUMNS, features.loc[row.name, list(FEATURE_COLUMNS)])
@@ -151,6 +257,8 @@ def persist_predictions(
                 source_data_reference=source_data_reference,
                 schema_version=metadata["schema_version"],
                 feature_payload=payload,
+                prediction_mode=prediction_mode.value,
+                scheduled_event_time_at_cutoff=scheduled_event_time,
                 model_id=registered_model.model_id,
                 model_version=registered_model.model_version,
                 model_type=registered_model.model_type,
@@ -159,8 +267,10 @@ def persist_predictions(
                 artifact_reference=registered_model.artifact_reference,
                 configuration_reference=registered_model.configuration_reference,
                 evaluation_status=registered_model.evaluation_status,
+                artifact_content_hash=registered_model.artifact_content_hash,
+                feature_schema_version=registered_model.feature_schema_version,
                 prediction_id=uuid4(),
-                prediction_cutoff=metadata["prediction_cutoff"],
+                prediction_cutoff=prediction_cutoff,
                 predicted_at=predicted_at,
                 prediction="over_2_5" if predicts_over else "under_2_5",
                 probabilities={

@@ -14,6 +14,7 @@ from src.api.schemas import (
     Page,
     PredictionResponse,
 )
+from src.db.models import Match, ModelVersion, Prediction
 from src.db.repositories import MatchRepository, ModelRepository, PredictionRepository
 from src.db.session import create_session_factory
 
@@ -45,10 +46,10 @@ def create_app(session_factory: sessionmaker[Session] | None = None) -> FastAPI:
         with factory() as session:
             yield session
 
-    SessionDependency = Annotated[Session, Depends(get_session)]
-
-    @app.get("/health")
-    def health(session: SessionDependency):
+    @app.get("/health", response_model=None)
+    def health(
+        session: Annotated[Session, Depends(get_session)],
+    ) -> dict[str, str | dict[str, str]]:
         try:
             session.execute(text("SELECT 1"))
         except Exception as error:
@@ -57,7 +58,7 @@ def create_app(session_factory: sessionmaker[Session] | None = None) -> FastAPI:
 
     @app.get("/matches", response_model=Page[MatchResponse])
     def list_matches(
-        session: SessionDependency,
+        session: Annotated[Session, Depends(get_session)],
         league: str | None = None,
         season: str | None = None,
         event_from: datetime | None = None,
@@ -65,7 +66,7 @@ def create_app(session_factory: sessionmaker[Session] | None = None) -> FastAPI:
         status: str | None = None,
         limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
-    ):
+    ) -> dict[str, list[Match] | int]:
         _validate_range(event_from, event_to)
         items = MatchRepository(session).list(
             league=league,
@@ -79,7 +80,7 @@ def create_app(session_factory: sessionmaker[Session] | None = None) -> FastAPI:
         return {"items": items, "limit": limit, "offset": offset}
 
     @app.get("/matches/{match_id}", response_model=MatchDetailResponse)
-    def get_match(match_id: UUID, session: SessionDependency):
+    def get_match(match_id: UUID, session: Annotated[Session, Depends(get_session)]):
         match = MatchRepository(session).detail(match_id)
         if match is None:
             raise HTTPException(status_code=404, detail="Match not found")
@@ -87,7 +88,7 @@ def create_app(session_factory: sessionmaker[Session] | None = None) -> FastAPI:
 
     @app.get("/predictions", response_model=Page[PredictionResponse])
     def list_predictions(
-        session: SessionDependency,
+        session: Annotated[Session, Depends(get_session)],
         match_id: UUID | None = None,
         model_id: UUID | None = None,
         feature_version: str | None = None,
@@ -96,7 +97,7 @@ def create_app(session_factory: sessionmaker[Session] | None = None) -> FastAPI:
         status: str | None = None,
         limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
-    ):
+    ) -> dict[str, list[Prediction] | int]:
         _validate_range(event_from, event_to)
         items = PredictionRepository(session).list(
             match_id=match_id,
@@ -111,7 +112,7 @@ def create_app(session_factory: sessionmaker[Session] | None = None) -> FastAPI:
         return {"items": items, "limit": limit, "offset": offset}
 
     @app.get("/predictions/{prediction_id}", response_model=PredictionResponse)
-    def get_prediction(prediction_id: UUID, session: SessionDependency):
+    def get_prediction(prediction_id: UUID, session: Annotated[Session, Depends(get_session)]):
         prediction = PredictionRepository(session).get(prediction_id)
         if prediction is None:
             raise HTTPException(status_code=404, detail="Prediction not found")
@@ -119,12 +120,12 @@ def create_app(session_factory: sessionmaker[Session] | None = None) -> FastAPI:
 
     @app.get("/models", response_model=Page[ModelResponse])
     def list_models(
-        session: SessionDependency,
+        session: Annotated[Session, Depends(get_session)],
         model_type: str | None = None,
         status: str | None = None,
         limit: int = Query(default=100, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
-    ):
+    ) -> dict[str, list[ModelVersion] | int]:
         items = ModelRepository(session).list(
             model_type=model_type,
             status=status,
@@ -134,7 +135,11 @@ def create_app(session_factory: sessionmaker[Session] | None = None) -> FastAPI:
         return {"items": items, "limit": limit, "offset": offset}
 
     @app.get("/models/{model_id}", response_model=list[ModelResponse])
-    def get_model(model_id: UUID, session: SessionDependency, model_version: str | None = None):
+    def get_model(
+        model_id: UUID,
+        session: Annotated[Session, Depends(get_session)],
+        model_version: str | None = None,
+    ):
         versions = ModelRepository(session).get(model_id, model_version)
         if not versions:
             raise HTTPException(status_code=404, detail="Model not found")

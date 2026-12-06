@@ -4,21 +4,25 @@ This linker is conservative: exact datetime + canonicalized teams + competition
 must match for an exact match. It detects duplicates, ambiguous date-only fallbacks,
 and produces CSV reports for manual inspection.
 """
+from collections.abc import Iterable
 from pathlib import Path
-import pandas as pd
+from typing import Any
 import uuid
-from datetime import datetime
+
+import pandas as pd
 from src.normalization.team_aliases import to_canonical
 
 
-def canonical_team_name(name):
+def canonical_team_name(name: str | None) -> str | None:
     canonical = to_canonical(name)
     if canonical and canonical.lower().endswith(" fc"):
         canonical = to_canonical(canonical[:-3].strip())
     return canonical
 
 
-def canonical_key_components(row):
+def canonical_key_components(
+    row: pd.Series[Any],
+) -> tuple[Any, Any, str, str, pd.Timestamp | None, str, str]:
     league = row.get("league") or ""
     season = row.get("season") or ""
     home = (canonical_team_name(row.get("home_team") or "") or "").strip().lower()
@@ -29,7 +33,7 @@ def canonical_key_components(row):
     date_only = ""
     if pd.notna(dt) and dt is not None:
         try:
-            dt_parsed = pd.to_datetime(dt)
+            dt_parsed = pd.Timestamp(dt)
             dt_iso = dt_parsed.isoformat()
             date_only = dt_parsed.date().isoformat()
         except Exception:
@@ -37,7 +41,7 @@ def canonical_key_components(row):
     return league, season, home, away, dt_parsed, dt_iso, date_only
 
 
-def link_matches(matches_df: pd.DataFrame):
+def link_matches(matches_df: pd.DataFrame) -> pd.DataFrame:
     df = matches_df.copy()
     if "match_date_utc" in df.columns:
         df["match_date_utc"] = pd.to_datetime(df["match_date_utc"], errors="coerce")
@@ -55,19 +59,34 @@ def link_matches(matches_df: pd.DataFrame):
         df["is_duplicate"] = False
 
     # primary full key (exact match candidate)
-    df["primary_key"] = df.apply(lambda r: f"{r['league_k']}|{r['season_k']}|{r['home_k']}|{r['away_k']}|{r['dt_iso']}" if r['dt_iso'] else "", axis=1)
-    df["date_key"] = df.apply(lambda r: f"{r['league_k']}|{r['season_k']}|{r['home_k']}|{r['away_k']}|{r['date_only']}" if r['date_only'] else "", axis=1)
+    key_values = df.reindex(
+        columns=("league_k", "season_k", "home_k", "away_k", "dt_iso", "date_only"),
+        fill_value="",
+    )
+    primary_keys: list[str] = []
+    date_keys: list[str] = []
+    for league, season, home, away, dt_iso, date_only in key_values.itertuples(
+        index=False, name=None
+    ):
+        prefix = f"{league}|{season}|{home}|{away}"
+        primary_keys.append(f"{prefix}|{dt_iso}" if dt_iso else "")
+        date_keys.append(f"{prefix}|{date_only}" if date_only else "")
+    df["primary_key"] = primary_keys
+    df["date_key"] = date_keys
 
-    results = []
+    results: list[dict[Any, Any]] = []
 
     # exact matches by primary_key
     prim_groups = df[df['primary_key'] != ""].groupby('primary_key')
     for key, g in prim_groups:
-        canon_id = uuid.uuid5(uuid.NAMESPACE_URL, key).hex
+        canon_id = uuid.uuid5(uuid.NAMESPACE_URL, str(key)).hex
         # Multiple independent sources are required before this can be called a
         # cross-source match; same-source rows remain canonicalized duplicates.
         if len(g) > 1:
-            independent_sources = g['source'].dropna().astype(str).replace('', pd.NA).dropna().nunique() if 'source' in g.columns else 0
+            independent_sources = (
+                len({str(source) for source in g["source"].dropna().tolist() if str(source)})
+                if "source" in g.columns else 0
+            )
             if independent_sources > 1:
                 status = 'matched'
                 reason = 'exact_key'
@@ -80,8 +99,8 @@ def link_matches(matches_df: pd.DataFrame):
                 status = 'ambiguous'
                 reason = 'duplicate_key_no_source_info'
                 confidence = 0.5
-            for _, row in g.iterrows():
-                out = row.to_dict()
+            for row in g.to_dict(orient="records"):
+                out = dict(row)
                 out['canonical_match_id'] = canon_id
                 out['match_status'] = status
                 out['match_confidence'] = confidence
@@ -89,29 +108,41 @@ def link_matches(matches_df: pd.DataFrame):
                 results.append(out)
         else:
             # singleton primary_key: ensure there's no conflicting time candidates
-            row = g.iloc[0]
-            team_candidates = df[(df['league_k'] == row['league_k']) & (df['season_k'] == row['season_k']) & (df['home_k'] == row['home_k']) & (df['away_k'] == row['away_k'])]
+            row = g.to_dict(orient="records")[0]
+            team_candidates = df.loc[
+                (df['league_k'] == row['league_k'])
+                & (df['season_k'] == row['season_k'])
+                & (df['home_k'] == row['home_k'])
+                & (df['away_k'] == row['away_k']),
+                :,
+            ]
             distinct_times = team_candidates['dt_iso'].nunique()
             if distinct_times > 1:
                 # conflicting times across sources -> do not assume match
-                out = row.to_dict()
-                out['canonical_match_id'] = uuid.uuid5(uuid.NAMESPACE_URL, key).hex
+                out = dict(row)
+                out['canonical_match_id'] = uuid.uuid5(uuid.NAMESPACE_URL, str(key)).hex
                 out['match_status'] = 'unmatched'
                 out['match_confidence'] = 0.0
                 out['matching_reason'] = 'conflicting_times'
                 results.append(out)
             else:
                 # detect same teams+time reported under different competitions -> conservative unmatched
-                cross_league = df[(df['home_k'] == row['home_k']) & (df['away_k'] == row['away_k']) & (df['dt_iso'] == row['dt_iso']) & (df['league_k'] != row['league_k'])]
+                cross_league = df.loc[
+                    (df['home_k'] == row['home_k'])
+                    & (df['away_k'] == row['away_k'])
+                    & (df['dt_iso'] == row['dt_iso'])
+                    & (df['league_k'] != row['league_k']),
+                    :,
+                ]
                 if len(cross_league) > 0:
-                    out = row.to_dict()
-                    out['canonical_match_id'] = uuid.uuid5(uuid.NAMESPACE_URL, key).hex
+                    out = dict(row)
+                    out['canonical_match_id'] = uuid.uuid5(uuid.NAMESPACE_URL, str(key)).hex
                     out['match_status'] = 'unmatched'
                     out['match_confidence'] = 0.0
                     out['matching_reason'] = 'conflicting_competitions'
                     results.append(out)
                     continue
-                out = row.to_dict()
+                out = dict(row)
                 out['canonical_match_id'] = canon_id
                 if ('source' in df.columns) and ('source_id' in df.columns):
                     out['match_status'] = 'unmatched'
@@ -125,14 +156,24 @@ def link_matches(matches_df: pd.DataFrame):
 
     # rows without primary_key -> use date-only fallback or mark unmatched/ambiguous
     no_time = df[df['primary_key'] == ""]
-    for idx, row in no_time.iterrows():
+    for row in no_time.to_dict(orient="records"):
         dk = row['date_key']
         if not dk:
-            out = row.to_dict()
+            out = dict(row)
             # try to find team-matching candidates with dates
-            team_candidates = df[(df['league_k'] == row['league_k']) & (df['season_k'] == row['season_k']) & (df['home_k'] == row['home_k']) & (df['away_k'] == row['away_k']) & (df['primary_key'] != "")]
+            team_candidates = df.loc[
+                (df['league_k'] == row['league_k'])
+                & (df['season_k'] == row['season_k'])
+                & (df['home_k'] == row['home_k'])
+                & (df['away_k'] == row['away_k'])
+                & (df['primary_key'] != ""),
+                :,
+            ]
             if 'source' in df.columns:
-                team_candidates = team_candidates[team_candidates['source'] != row.get('source')]
+                source_mask: pd.Series[bool] = (
+                    team_candidates["source"] != row.get("source")
+                )
+                team_candidates = team_candidates.loc[source_mask, :]
             if len(team_candidates) == 1:
                 cand = team_candidates.iloc[0]
                 canon_id = uuid.uuid5(uuid.NAMESPACE_URL, f"{cand['primary_key']}").hex
@@ -170,28 +211,32 @@ def link_matches(matches_df: pd.DataFrame):
             results.append(out)
             continue
 
-        candidates = df[(df['date_key'] == dk) & (df['primary_key'] != "")]
+        candidates_mask: pd.Series[bool] = (
+            (df["date_key"] == dk) & (df["primary_key"] != "")
+        )
+        candidates = df.loc[candidates_mask, :]
         if 'source' in df.columns:
-            candidates = candidates[candidates['source'] != row.get('source')]
+            source_mask: pd.Series[bool] = candidates["source"] != row.get("source")
+            candidates = candidates.loc[source_mask, :]
         if len(candidates) == 1:
             cand = candidates.iloc[0]
             canon_id = uuid.uuid5(uuid.NAMESPACE_URL, f"{cand['primary_key']}").hex
-            out = row.to_dict()
+            out = dict(row)
             out['canonical_match_id'] = canon_id
             out['match_status'] = 'matched'
             out['match_confidence'] = 0.8
             out['matching_reason'] = 'date_fallback'
             results.append(out)
         elif len(candidates) > 1:
-            out = row.to_dict()
+            out = dict(row)
             out['canonical_match_id'] = ''
             out['match_status'] = 'ambiguous'
             out['match_confidence'] = 0.5
             out['matching_reason'] = 'multiple_date_candidates'
             results.append(out)
         else:
-            out = row.to_dict()
-            out['canonical_match_id'] = uuid.uuid5(uuid.NAMESPACE_URL, dk).hex
+            out = dict(row)
+            out['canonical_match_id'] = uuid.uuid5(uuid.NAMESPACE_URL, str(dk)).hex
             out['match_status'] = 'unmatched'
             out['match_confidence'] = 0.0
             out['matching_reason'] = 'no_candidates'
@@ -215,7 +260,7 @@ def link_matches(matches_df: pd.DataFrame):
     return result
 
 
-def cli(in_path: Path, out_path: Path):
+def cli(in_path: Path | Iterable[Path], out_path: Path) -> None:
     input_paths = [in_path] if isinstance(in_path, Path) else in_path
     frames = [
         pd.read_csv(path, parse_dates=["match_date_utc"]) if path.suffix == ".csv" else pd.read_parquet(path)
@@ -231,7 +276,7 @@ def cli(in_path: Path, out_path: Path):
         for source in sources
     }
     fdco_records = int((linked['source'] == 'football-data.co.uk').sum()) if 'source' in linked.columns else 0
-    report = {
+    report: dict[str, str | int] = {
         'fdco_records_processed': fdco_records,
         'canonical_ids_generated': int(linked['canonical_match_id'].nunique()),
         'duplicate_status': f"{int(linked['is_duplicate'].sum())} duplicate records",

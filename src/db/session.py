@@ -1,6 +1,6 @@
 from contextlib import contextmanager
 import os
-from collections.abc import Iterator
+from collections.abc import Generator
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
@@ -27,7 +27,7 @@ def create_test_session_factory() -> sessionmaker[Session]:
 
 
 @contextmanager
-def session_scope(database_url: str | None = None) -> Iterator[Session]:
+def session_scope(database_url: str | None = None) -> Generator[Session]:
     """Provide one transaction-scoped session, committing or rolling back atomically."""
     factory = create_session_factory(database_url)
     with factory() as session:

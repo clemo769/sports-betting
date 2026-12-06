@@ -4,6 +4,7 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import (
+    and_,
     CheckConstraint,
     CHAR,
     DateTime,
@@ -11,7 +12,6 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Numeric,
-    PrimaryKeyConstraint,
     Text,
     UniqueConstraint,
     text,
@@ -37,6 +37,7 @@ class Match(Base):
         CheckConstraint("btrim(home_team) <> ''", name="ck_match_home_team_nonempty"),
         CheckConstraint("btrim(away_team) <> ''", name="ck_match_away_team_nonempty"),
         CheckConstraint("home_team <> away_team", name="ck_match_distinct_teams"),
+        UniqueConstraint("match_id", "sport", name="uq_match_id_sport"),
         CheckConstraint(
             "actual_start_at IS NULL OR completed_at IS NULL OR actual_start_at <= completed_at",
             name="ck_match_actual_start_before_completion",
@@ -72,7 +73,9 @@ class Match(Base):
 
     source_records: Mapped[list["SourceRecord"]] = relationship(back_populates="match")
     feature_sets: Mapped[list["FeatureSet"]] = relationship(back_populates="match")
-    predictions: Mapped[list["Prediction"]] = relationship(back_populates="match")
+    predictions: Mapped[list["Prediction"]] = relationship(
+        back_populates="match", foreign_keys="Prediction.match_id"
+    )
     result_observations: Mapped[list["ResultObservation"]] = relationship(back_populates="match")
 
 
@@ -253,6 +256,77 @@ class FeatureSet(Base):
     predictions: Mapped[list["Prediction"]] = relationship(back_populates="feature_set")
 
 
+class MarketDefinition(Base):
+    __tablename__ = "market_definition"
+    __table_args__ = (
+        CheckConstraint("btrim(sport_code) <> ''", name="ck_market_definition_sport_nonempty"),
+        CheckConstraint("btrim(market_code) <> ''", name="ck_market_definition_code_nonempty"),
+        CheckConstraint(
+            "btrim(identity_spec_version) <> ''",
+            name="ck_market_definition_spec_version_nonempty",
+        ),
+        CheckConstraint(
+            "identity_sha256 ~ '^[0-9a-f]{64}$'",
+            name="ck_market_definition_identity_sha256",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(canonical_variant) IN ('array', 'object')",
+            name="ck_market_definition_variant_json",
+        ),
+        UniqueConstraint(
+            "sport_code", "market_code", "identity_spec_version", "canonical_variant",
+            name="uq_market_definition_canonical_identity",
+        ),
+        UniqueConstraint(
+            "identity_sha256", "sport_code", name="uq_market_definition_identity_sport"
+        ),
+        Index("ix_market_definition_sport_code", "sport_code"),
+        Index("ix_market_definition_market_code", "market_code"),
+    )
+
+    identity_sha256: Mapped[str] = mapped_column(CHAR(64), primary_key=True)
+    sport_code: Mapped[str] = mapped_column(Text, nullable=False)
+    market_code: Mapped[str] = mapped_column(Text, nullable=False)
+    identity_spec_version: Mapped[str] = mapped_column(Text, nullable=False)
+    canonical_variant: Mapped[Any] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP")
+    )
+
+
+class ModelFamily(Base):
+    __tablename__ = "model_family"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["market_identity_sha256"],
+            ["market_definition.identity_sha256"],
+            name="fk_model_family_market_identity_market_definition",
+        ),
+        UniqueConstraint("model_id", "market_identity_sha256", name="uq_model_family_id_market"),
+        CheckConstraint(
+            "identity_status IN ('verified', 'unknown')",
+            name="ck_model_family_identity_status",
+        ),
+        CheckConstraint(
+            "(identity_status = 'verified' AND market_identity_sha256 IS NOT NULL) OR "
+            "(identity_status = 'unknown' AND market_identity_sha256 IS NULL)",
+            name="ck_model_family_identity_status_consistent",
+        ),
+        Index("ix_model_family_market_identity", "market_identity_sha256"),
+    )
+
+    model_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), primary_key=True)
+    market_identity_sha256: Mapped[str | None] = mapped_column(CHAR(64))
+    identity_status: Mapped[str] = mapped_column(Text, nullable=False, server_default="unknown")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP")
+    )
+
+    model_versions: Mapped[list["ModelVersion"]] = relationship(
+        back_populates="model_family", foreign_keys="ModelVersion.model_id"
+    )
+
+
 class ModelVersion(Base):
     __tablename__ = "model"
     __table_args__ = (
@@ -282,15 +356,50 @@ class ModelVersion(Base):
             "evaluation_status IN ('unevaluated', 'passed', 'failed', 'retired')",
             name="ck_model_evaluation_status",
         ),
+        UniqueConstraint(
+            "model_id", "model_version", "market_identity_sha256",
+            name="uq_model_version_identity_market",
+        ),
+        ForeignKeyConstraint(
+            ["training_run_id"],
+            ["training_run.training_run_id"],
+            name="fk_model_training_run_id_training_run",
+        ),
+        ForeignKeyConstraint(
+            ["model_id"], ["model_family.model_id"],
+            name="fk_model_family_id_model_family",
+        ),
+        ForeignKeyConstraint(
+            ["model_id", "market_identity_sha256"],
+            ["model_family.model_id", "model_family.market_identity_sha256"],
+            name="fk_model_version_family_market_identity",
+        ),
+        ForeignKeyConstraint(
+            ["training_run_id", "market_identity_sha256"],
+            ["training_run.training_run_id", "training_run.market_identity_sha256"],
+            name="fk_model_version_training_run_market_identity",
+        ),
         Index("ix_model_family_created_at", "model_id", text("created_at DESC")),
         Index("ix_model_feature_evaluation_status", "feature_version", "evaluation_status"),
         Index("ix_model_training_run_id", "training_run_id"),
+        Index("ix_model_market_identity", "market_identity_sha256"),
+        CheckConstraint(
+            "market_identity_status IN ('verified', 'unknown')",
+            name="ck_model_market_identity_status",
+        ),
+        CheckConstraint(
+            "(market_identity_status = 'verified' AND market_identity_sha256 IS NOT NULL) OR "
+            "(market_identity_status = 'unknown' AND market_identity_sha256 IS NULL)",
+            name="ck_model_market_identity_status_consistent",
+        ),
     )
 
     model_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), primary_key=True)
     model_version: Mapped[str] = mapped_column(Text, primary_key=True)
     model_type: Mapped[str] = mapped_column(Text, nullable=False)
     feature_version: Mapped[str] = mapped_column(Text, nullable=False)
+    market_identity_sha256: Mapped[str | None] = mapped_column(CHAR(64))
+    market_identity_status: Mapped[str] = mapped_column(Text, nullable=False, server_default="unknown")
     training_run_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
     training_data_reference: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     artifact_reference: Mapped[str] = mapped_column(Text, nullable=False)
@@ -303,6 +412,15 @@ class ModelVersion(Base):
     evaluation_status: Mapped[str] = mapped_column(Text, nullable=False)
 
     predictions: Mapped[list["Prediction"]] = relationship(back_populates="model_version_record")
+    training_run: Mapped["TrainingRun"] = relationship(
+        back_populates="model_versions", foreign_keys=[training_run_id]
+    )
+    model_family: Mapped[ModelFamily] = relationship(
+        back_populates="model_versions", foreign_keys=[model_id]
+    )
+    evaluations: Mapped[list["ModelEvaluation"]] = relationship(
+        back_populates="model_version_record"
+    )
 
 
 class Prediction(Base):
@@ -332,6 +450,30 @@ class Prediction(Base):
             f"prediction_mode IN ({_PREDICTION_MODE_SQL_VALUES})",
             name="ck_prediction_prediction_mode",
         ),
+        ForeignKeyConstraint(
+            ["match_id", "sport_code"],
+            ["match.match_id", "match.sport"],
+            name="fk_prediction_match_sport",
+        ),
+        ForeignKeyConstraint(
+            ["market_identity_sha256", "sport_code"],
+            ["market_definition.identity_sha256", "market_definition.sport_code"],
+            name="fk_prediction_market_sport",
+        ),
+        ForeignKeyConstraint(
+            ["model_id", "market_identity_sha256"],
+            ["model_family.model_id", "model_family.market_identity_sha256"],
+            name="fk_prediction_model_market_identity",
+        ),
+        CheckConstraint(
+            "market_identity_status IN ('verified', 'unknown')",
+            name="ck_prediction_market_identity_status",
+        ),
+        CheckConstraint(
+            "(market_identity_status = 'verified' AND market_identity_sha256 IS NOT NULL AND sport_code IS NOT NULL) OR "
+            "(market_identity_status = 'unknown' AND market_identity_sha256 IS NULL AND sport_code IS NULL)",
+            name="ck_prediction_market_identity_status_consistent",
+        ),
         Index(
             "ix_prediction_match_predicted_at",
             "match_id",
@@ -344,6 +486,12 @@ class Prediction(Base):
             text("predicted_at DESC"),
         ),
         Index("ix_prediction_cutoff", "prediction_cutoff"),
+        Index(
+            "ix_prediction_sport_market_predicted_at",
+            "sport_code",
+            "market_identity_sha256",
+            text("predicted_at DESC"),
+        ),
         Index("ix_prediction_status_predicted_at", "status", text("predicted_at DESC")),
     )
 
@@ -361,6 +509,9 @@ class Prediction(Base):
     model_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
     model_version: Mapped[str] = mapped_column(Text, nullable=False)
     feature_version: Mapped[str] = mapped_column(Text, nullable=False)
+    sport_code: Mapped[str | None] = mapped_column(Text)
+    market_identity_sha256: Mapped[str | None] = mapped_column(CHAR(64))
+    market_identity_status: Mapped[str] = mapped_column(Text, nullable=False, server_default="unknown")
     prediction_cutoff: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     predicted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     prediction: Mapped[str] = mapped_column(Text, nullable=False)
@@ -369,7 +520,9 @@ class Prediction(Base):
     status: Mapped[str] = mapped_column(Text, nullable=False)
     prediction_mode: Mapped[str | None] = mapped_column(Text)
 
-    match: Mapped[Match] = relationship(back_populates="predictions")
+    match: Mapped[Match] = relationship(
+        back_populates="predictions", foreign_keys=[match_id]
+    )
     feature_set: Mapped[FeatureSet] = relationship(back_populates="predictions")
     model_version_record: Mapped[ModelVersion] = relationship(back_populates="predictions")
 
@@ -467,4 +620,240 @@ class ResultObservation(Base):
     superseding_observations: Mapped[list["ResultObservation"]] = relationship(
         foreign_keys=[supersedes_observation_id],
         back_populates="supersedes_observation",
+    )
+
+
+class TrainingRun(Base):
+    __tablename__ = "training_run"
+    __table_args__ = (
+        CheckConstraint(
+            "dataset_sha256 IS NULL OR (char_length(btrim(dataset_sha256)) = 64 "
+            "AND btrim(dataset_sha256) ~ '^[0-9a-f]{64}$')",
+            name="ck_training_run_dataset_sha256",
+        ),
+        CheckConstraint(
+            "configuration_sha256 IS NULL OR (char_length(btrim(configuration_sha256)) = 64 "
+            "AND btrim(configuration_sha256) ~ '^[0-9a-f]{64}$')",
+            name="ck_training_run_configuration_sha256",
+        ),
+        CheckConstraint(
+            "status IN ('completed', 'legacy_unverified')",
+            name="ck_training_run_status",
+        ),
+        ForeignKeyConstraint(
+            ["market_identity_sha256"],
+            ["market_definition.identity_sha256"],
+            name="fk_training_run_market_identity_market_definition",
+        ),
+        UniqueConstraint(
+            "training_run_id", "market_identity_sha256",
+            name="uq_training_run_id_market_identity",
+        ),
+        CheckConstraint(
+            "identity_status IN ('verified', 'unknown')",
+            name="ck_training_run_identity_status",
+        ),
+        CheckConstraint(
+            "(identity_status = 'verified' AND market_identity_sha256 IS NOT NULL) OR "
+            "(identity_status = 'unknown' AND market_identity_sha256 IS NULL)",
+            name="ck_training_run_identity_status_consistent",
+        ),
+        CheckConstraint(
+            "finished_at IS NULL OR started_at IS NULL OR finished_at >= started_at",
+            name="ck_training_run_finished_after_started",
+        ),
+        Index("ix_training_run_dataset_sha256", "dataset_sha256"),
+        Index("ix_training_run_market_identity", "market_identity_sha256"),
+    )
+
+    training_run_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), primary_key=True)
+    market_identity_sha256: Mapped[str | None] = mapped_column(CHAR(64))
+    identity_status: Mapped[str] = mapped_column(Text, nullable=False, server_default="unknown")
+    dataset_sha256: Mapped[str | None] = mapped_column(CHAR(64))
+    dataset_uri: Mapped[str | None] = mapped_column(Text)
+    training_data_reference: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    configuration_reference: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    configuration_sha256: Mapped[str | None] = mapped_column(CHAR(64))
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP")
+    )
+
+    model_versions: Mapped[list[ModelVersion]] = relationship(
+        back_populates="training_run", foreign_keys="ModelVersion.training_run_id"
+    )
+
+
+class ModelEvaluation(Base):
+    __tablename__ = "model_evaluation"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["model_id", "model_version"],
+            ["model.model_id", "model.model_version"],
+            name="fk_model_evaluation_model_version_model",
+        ),
+        ForeignKeyConstraint(
+            ["training_run_id"],
+            ["training_run.training_run_id"],
+            name="fk_model_evaluation_training_run_id_training_run",
+        ),
+        ForeignKeyConstraint(
+            ["market_identity_sha256"],
+            ["market_definition.identity_sha256"],
+            name="fk_model_evaluation_market_definition",
+        ),
+        ForeignKeyConstraint(
+            ["model_id", "market_identity_sha256"],
+            ["model_family.model_id", "model_family.market_identity_sha256"],
+            name="fk_model_evaluation_family_market_identity",
+        ),
+        ForeignKeyConstraint(
+            ["training_run_id", "market_identity_sha256"],
+            ["training_run.training_run_id", "training_run.market_identity_sha256"],
+            name="fk_model_evaluation_run_market_identity",
+        ),
+        UniqueConstraint(
+            "evaluation_id", "model_id", "model_version",
+            name="uq_model_evaluation_id_model_version",
+        ),
+        UniqueConstraint(
+            "evaluation_id", "model_id", "model_version", "market_identity_sha256",
+            name="uq_model_evaluation_id_version_market",
+        ),
+        CheckConstraint(
+            "artifact_content_hash IS NOT NULL AND char_length(btrim(artifact_content_hash)) = 64 "
+            "AND btrim(artifact_content_hash) ~ '^[0-9a-f]{64}$'",
+            name="ck_model_evaluation_artifact_sha256",
+        ),
+        CheckConstraint(
+            "training_dataset_sha256 IS NOT NULL AND char_length(btrim(training_dataset_sha256)) = 64 "
+            "AND btrim(training_dataset_sha256) ~ '^[0-9a-f]{64}$'",
+            name="ck_model_evaluation_training_dataset_sha256",
+        ),
+        CheckConstraint(
+            "evaluation_dataset_sha256 IS NOT NULL AND char_length(btrim(evaluation_dataset_sha256)) = 64 "
+            "AND btrim(evaluation_dataset_sha256) ~ '^[0-9a-f]{64}$'",
+            name="ck_model_evaluation_dataset_sha256",
+        ),
+        CheckConstraint(
+            "evaluation_period_start <= evaluation_period_end",
+            name="ck_model_evaluation_period_order",
+        ),
+        CheckConstraint(
+            "evaluation_status IN ('passed', 'failed')",
+            name="ck_model_evaluation_status",
+        ),
+        CheckConstraint(
+            "identity_status IN ('verified', 'unknown')",
+            name="ck_model_evaluation_identity_status",
+        ),
+        CheckConstraint(
+            "(identity_status = 'verified' AND market_identity_sha256 IS NOT NULL) OR "
+            "(identity_status = 'unknown' AND market_identity_sha256 IS NULL)",
+            name="ck_model_evaluation_identity_status_consistent",
+        ),
+        Index("ix_model_evaluation_model_created_at", "model_id", "model_version", "created_at"),
+        Index("ix_model_evaluation_dataset_sha256", "evaluation_dataset_sha256"),
+        Index("ix_model_evaluation_market_identity", "market_identity_sha256"),
+    )
+
+    evaluation_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), primary_key=True)
+    model_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
+    model_version: Mapped[str] = mapped_column(Text, nullable=False)
+    training_run_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
+    market_identity_sha256: Mapped[str | None] = mapped_column(CHAR(64))
+    identity_status: Mapped[str] = mapped_column(Text, nullable=False, server_default="unknown")
+    artifact_content_hash: Mapped[str] = mapped_column(CHAR(64), nullable=False)
+    training_dataset_sha256: Mapped[str] = mapped_column(CHAR(64), nullable=False)
+    evaluation_dataset_sha256: Mapped[str] = mapped_column(CHAR(64), nullable=False)
+    evaluation_data_reference: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    evaluation_period_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    evaluation_period_end: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    split_policy: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    metrics: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    evaluation_configuration: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    feature_contracts: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    evaluation_status: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP")
+    )
+
+    model_version_record: Mapped[ModelVersion] = relationship(
+        back_populates="evaluations", foreign_keys=[model_id, model_version]
+    )
+    training_run: Mapped[TrainingRun] = relationship(
+        foreign_keys=[training_run_id]
+    )
+
+
+class ActiveModel(Base):
+    __tablename__ = "active_model"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["model_id", "model_version"],
+            ["model.model_id", "model.model_version"],
+            name="fk_active_model_model_version_model",
+        ),
+        ForeignKeyConstraint(
+            ["evaluation_id", "model_id", "model_version"],
+            [
+                "model_evaluation.evaluation_id",
+                "model_evaluation.model_id",
+                "model_evaluation.model_version",
+            ],
+            name="fk_active_model_evaluation_model_version",
+        ),
+        ForeignKeyConstraint(
+            ["model_id", "market_identity_sha256"],
+            ["model_family.model_id", "model_family.market_identity_sha256"],
+            name="fk_active_model_family_market_identity",
+        ),
+        ForeignKeyConstraint(
+            ["evaluation_id", "model_id", "model_version", "market_identity_sha256"],
+            [
+                "model_evaluation.evaluation_id",
+                "model_evaluation.model_id",
+                "model_evaluation.model_version",
+                "model_evaluation.market_identity_sha256",
+            ],
+            name="fk_active_model_evaluation_market_identity",
+        ),
+        CheckConstraint(
+            "identity_status IN ('verified', 'unknown')",
+            name="ck_active_model_identity_status",
+        ),
+        CheckConstraint(
+            "(identity_status = 'verified' AND market_identity_sha256 IS NOT NULL) OR "
+            "(identity_status = 'unknown' AND market_identity_sha256 IS NULL)",
+            name="ck_active_model_identity_status_consistent",
+        ),
+        Index(
+            "uq_active_model_market_identity",
+            "market_identity_sha256",
+            unique=True,
+            postgresql_where=text("market_identity_sha256 IS NOT NULL AND identity_status = 'verified'"),
+        ),
+    )
+
+    model_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), primary_key=True)
+    model_version: Mapped[str] = mapped_column(Text, nullable=False)
+    market_identity_sha256: Mapped[str | None] = mapped_column(CHAR(64))
+    identity_status: Mapped[str] = mapped_column(Text, nullable=False, server_default="unknown")
+    evaluation_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
+    activated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    activated_by: Mapped[str | None] = mapped_column(Text)
+    activation_reason: Mapped[str] = mapped_column(Text, nullable=False)
+
+    model_version_record: Mapped[ModelVersion] = relationship(
+        foreign_keys=[model_id, model_version]
+    )
+    evaluation: Mapped[ModelEvaluation] = relationship(
+        primaryjoin=lambda: and_(
+            ActiveModel.evaluation_id == ModelEvaluation.evaluation_id,
+            ActiveModel.model_id == ModelEvaluation.model_id,
+            ActiveModel.model_version == ModelEvaluation.model_version,
+        ),
+        viewonly=True,
     )

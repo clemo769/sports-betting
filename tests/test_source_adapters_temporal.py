@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import ast
 import hashlib
 import json
 from pathlib import Path
@@ -8,6 +9,7 @@ import pandas as pd
 import pytest
 
 from scripts.fetch_openfootball import fetch_matches
+from scripts.generate_venue_metadata import generate_venue_metadata
 from scripts.parse_fdco_csv import parse as parse_fdco
 from src.source_evidence import canonical_content_sha256
 from src.temporal import resolve_local_event_time, resolve_venue_timezone
@@ -99,6 +101,18 @@ def _write_fdco(path: Path, *, date="15/01/2024", time="20:00"):
     }]).to_csv(path, index=False)
 
 
+def test_venue_metadata_requires_a_known_home_team(tmp_path: Path) -> None:
+    source_path = tmp_path / "premier-league_2324.csv"
+    output_path = tmp_path / "venue_metadata.csv"
+    _write_fdco(source_path)
+    generate_venue_metadata(source_path, output_path)
+    assert pd.read_csv(output_path).loc[0, "venue_name"] == "Emirates Stadium"
+
+    pd.DataFrame([{"HomeTeam": None}]).to_csv(source_path, index=False)
+    with pytest.raises(ValueError, match="Unknown team"):
+        generate_venue_metadata(source_path, output_path)
+
+
 def test_fdco_preserves_raw_date_time_and_unknown_availability(tmp_path):
     source_path = tmp_path / "premier-league_2324.csv"
     _write_fdco(source_path, date="15/01/2024", time="20:05")
@@ -137,6 +151,9 @@ def test_fdco_preserves_raw_date_time_and_unknown_availability(tmp_path):
     assert evidence["revision"]["ordering_status"] == "unavailable"
     assert evidence["availability"]["status"] == "unknown"
     assert parsed.loc[0, "snapshot_row_identity"] == evidence["identity"]["snapshot_scoped_row_id"]
+    finality = ast.literal_eval(parsed.loc[0, "result_finality"])
+    assert finality["status"] == "final"
+    assert finality["evidence_basis"] == "fdco_full_time_goal_fields"
 
 
 def test_fdco_snapshot_row_identity_is_deterministic_and_keeps_duplicate_rows_distinct(tmp_path):
@@ -355,6 +372,8 @@ def test_openfootball_preserves_raw_event_and_snapshot_provenance(monkeypatch, t
     assert evidence["availability"]["status"] == "snapshot_available"
     assert evidence["revision"]["ordering_status"] == "unavailable"
     assert evidence["identity"]["provider_logical_record_id"] is None
+    assert ast.literal_eval(first["result_finality"])["status"] == "final"
+    assert ast.literal_eval(second["result_finality"])["status"] == "unknown"
 
 
 def test_openfootball_same_pinned_snapshot_has_deterministic_source_identity(monkeypatch, tmp_path):

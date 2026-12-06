@@ -18,7 +18,8 @@ def test_different_date_not_matched():
     linked = link_matches(df)
     # two distinct keys -> both matched separately (different canonical ids)
     first_id = linked.iloc[0]["canonical_match_id"]
-    assert len(linked[linked["canonical_match_id"] == first_id]) == 1
+    same_id: pd.Series[bool] = linked["canonical_match_id"] == first_id
+    assert linked.loc[same_id, :].shape[0] == 1
 
 
 def test_ambiguous_duplicates():
