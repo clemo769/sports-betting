@@ -32,6 +32,10 @@ from src.features.training_data import (
     TRAINING_FEATURE_COLUMNS,
     validate_training_dataset,
 )
+from src.features.benchmark_market_models import (
+    _paired_event_group_log_loss_improvement,
+    evaluate_predictions,
+)
 from src.market_identity import MarketDefinition
 from src.market_contracts import MarketContractError, get_market_contract_by_identity
 from src.models.training_configuration import (
@@ -241,6 +245,7 @@ def _fit_and_evaluate(
     validation_probabilities = probability_matrix(validation_matrix, validation_labels)
     test_probabilities = probability_matrix(test_matrix, test_labels)
     label_indices = list(range(class_count))
+    task_type = "binary" if class_count == 2 else "multiclass"
     try:
         validation_log_loss = float(log_loss(validation_labels, validation_probabilities, labels=label_indices))
         baseline_log_loss = float(log_loss(
@@ -277,17 +282,75 @@ def _fit_and_evaluate(
         axis=1,
     ) / np.log(class_count)
     validation_uncertainty = float(normalized_entropy.mean())
+    test_baseline_probabilities = np.tile(training_baseline, (len(test_labels), 1))
+    test_baseline_log_loss = float(log_loss(
+        test_labels, test_baseline_probabilities, labels=label_indices
+    ))
+    test_event_groups = pd.to_datetime(test_segment["match_date_utc"], utc=True).to_numpy()
+    paired_test_comparison = _paired_event_group_log_loss_improvement(
+        test_labels.to_numpy(),
+        test_probabilities,
+        test_baseline_probabilities,
+        test_event_groups,
+        tuple(label_indices),
+        repetitions=500,
+        seed=parameters.get("seed", 0),
+    )
+    selected_candidate = (
+        "training_frequency_baseline"
+        if (
+            baseline_log_loss is None
+            or validation_log_loss is None
+            or baseline_log_loss <= validation_log_loss
+        )
+        else "xgboost"
+    )
+    promotion_eligible = (
+        selected_candidate == "xgboost"
+        and paired_test_comparison["meaningful_predictive_improvement"]
+    )
+    validation_metrics = evaluate_predictions(
+        validation_labels.to_numpy(), validation_probabilities, task_type, tuple(label_indices)
+    )
+    test_metrics = evaluate_predictions(
+        test_labels.to_numpy(), test_probabilities, task_type, tuple(label_indices)
+    )
+    validation_baseline_metrics = evaluate_predictions(
+        validation_labels.to_numpy(),
+        np.tile(training_baseline, (len(validation_labels), 1)),
+        task_type,
+        tuple(label_indices),
+    )
+    test_baseline_metrics = evaluate_predictions(
+        test_labels.to_numpy(), test_baseline_probabilities, task_type, tuple(label_indices)
+    )
     metrics: dict[str, float | None] = {
         "log_loss": float(log_loss(test_labels, test_probabilities, labels=label_indices)),
         "brier_score": float(np.mean(np.sum((test_probabilities - np.eye(class_count)[test_labels.to_numpy()]) ** 2, axis=1))),
         "accuracy": float(accuracy_score(test_labels, test_probabilities.argmax(axis=1))),
         "validation_log_loss": validation_log_loss,
         "training_frequency_baseline_log_loss": baseline_log_loss,
+        "test_training_frequency_baseline_log_loss": test_baseline_log_loss,
+        "selected_validation_candidate": selected_candidate,
+        "paired_test_comparison_vs_training_frequency_baseline": paired_test_comparison,
+        "promotion_eligible": promotion_eligible,
+        "validation_candidate_metrics": validation_metrics,
+        "validation_training_frequency_baseline_metrics": validation_baseline_metrics,
+        "test_candidate_metrics": test_metrics,
+        "test_training_frequency_baseline_metrics": test_baseline_metrics,
         "validation_calibration_error": validation_calibration_error,
         "validation_sample_count": int(len(validation_labels)),
         "feature_coverage": validation_feature_coverage,
         "verified_source_coverage": validation_source_coverage,
         "prediction_uncertainty": validation_uncertainty,
+        "training_frequency_baseline_probabilities": training_baseline.tolist(),
+        "training_class_distribution": {
+            str(index): {
+                "count": int(class_counts[index]),
+                "rate": float(class_counts[index] / class_counts.sum()),
+            }
+            for index in range(class_count)
+        },
         "class_order": class_order,
     }
     try:
@@ -817,7 +880,8 @@ def train(
             ).encode("utf-8")
         ).hexdigest()
         evaluation_data_reference["dataset_sha256"] = evaluation_dataset_sha256
-        evaluation_status = "failed"
+        promotion_eligible = metrics.get("promotion_eligible") is True
+        evaluation_status = "passed" if promotion_eligible else "failed"
         evaluation_record = {
             "evaluation_id": uuid4(),
             "evaluation_dataset_sha256": evaluation_dataset_sha256,
@@ -830,11 +894,27 @@ def train(
             ),
             "metrics": metrics,
             "evaluation_configuration": {
-                "metrics": ["log_loss", "brier_score", "roc_auc"],
+                "metrics": [
+                    "log_loss",
+                    "brier_score",
+                    "accuracy",
+                    "roc_auc",
+                    "validation_calibration_error",
+                    "prediction_uncertainty",
+                    "paired_test_comparison_vs_training_frequency_baseline",
+                ],
                 "final_holdout_only": True,
                 "split_policy": split_policy,
                 "training_configuration_sha256": configuration_sha256,
-                "promotion_eligibility": "not_established_missing_baseline_and_uncertainty",
+                "candidate_selection_metric": "validation_log_loss_only",
+                "selected_validation_candidate": metrics.get("selected_validation_candidate"),
+                "test_metrics_used_for_selection": False,
+                "promotion_criteria_version": "paired-event-group-baseline-v1",
+                "promotion_eligibility": (
+                    "candidate_won_validation_and_paired_test_ci_lower_above_zero"
+                    if promotion_eligible
+                    else "failed_or_insufficient_paired_test_evidence"
+                ),
             },
             "evaluation_status": evaluation_status,
         }

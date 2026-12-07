@@ -48,7 +48,12 @@ from src.features.temporal_contract import (
 from src.models.artifact_storage import read_verified_bytes, resolve_local_artifact_uri
 from src.models.training_configuration import TrainingConfiguration
 from src.market_identity import MarketDefinition as MarketIdentityDefinition
-from src.source_evidence import is_evidence_dict, is_evidence_list, persisted_snapshot_row_id
+from src.source_evidence import (
+    canonical_json_bytes,
+    is_evidence_dict,
+    is_evidence_list,
+    persisted_snapshot_row_id,
+)
 from src.temporal import PredictionMode
 
 
@@ -214,6 +219,41 @@ def _reference_source_evidence(source_data_reference: dict[str, Any]) -> dict[st
             for item in field["evidence"]:
                 add_evidence(item)
     return evidence_by_id
+
+
+def feature_set_artifact_sha256(
+    *,
+    match_id: UUID,
+    prediction_cutoff: datetime,
+    feature_version: str,
+    feature_generation_version: str,
+    schema_version: str,
+    source_data_reference: dict[str, Any],
+    feature_payload: dict[str, Any],
+    prediction_mode: str | None,
+    scheduled_event_time_at_cutoff: datetime | None,
+) -> str:
+    """Hash the canonical persisted feature payload and its exact temporal/evidence context."""
+    payload = {
+        "artifact_schema": "feature-set-canonical-json-v1",
+        "match_id": str(match_id),
+        "prediction_cutoff": validate_timezone_aware_utc(
+            prediction_cutoff, "prediction_cutoff"
+        ).isoformat(),
+        "feature_version": feature_version,
+        "feature_generation_version": feature_generation_version,
+        "schema_version": schema_version,
+        "source_data_reference": source_data_reference,
+        "feature_payload": feature_payload,
+        "prediction_mode": prediction_mode,
+        "scheduled_event_time_at_cutoff": (
+            validate_timezone_aware_utc(
+                scheduled_event_time_at_cutoff, "scheduled_event_time_at_cutoff"
+            ).isoformat()
+            if scheduled_event_time_at_cutoff is not None else None
+        ),
+    }
+    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
 
 
 def _validate_complete_source_reference(
@@ -571,6 +611,7 @@ def persist_feature_set(
     feature_payload: dict[str, Any],
     prediction_mode: str | PredictionMode | None = None,
     scheduled_event_time_at_cutoff: datetime | None = None,
+    artifact_content_hash: str | None = None,
 ) -> FeatureSet:
     """Persist one immutable feature-set instance tied to a match and cutoff."""
     prediction_cutoff = _require_aware(prediction_cutoff, "prediction_cutoff")
@@ -603,6 +644,20 @@ def persist_feature_set(
         )
     else:
         scheduled_event_time_at_cutoff = None
+    computed_artifact_hash = feature_set_artifact_sha256(
+        match_id=match_id,
+        prediction_cutoff=prediction_cutoff,
+        feature_version=feature_version,
+        feature_generation_version=feature_generation_version,
+        schema_version=schema_version,
+        source_data_reference=source_data_reference,
+        feature_payload=feature_payload,
+        prediction_mode=mode.value if mode is not None else None,
+        scheduled_event_time_at_cutoff=scheduled_event_time_at_cutoff,
+    )
+    if artifact_content_hash is not None and artifact_content_hash != computed_artifact_hash:
+        raise ValueError("feature artifact hash does not match canonical feature-set content")
+    artifact_content_hash = computed_artifact_hash
     _validate_source_availability(
         session,
         source_record_ids,
@@ -624,6 +679,8 @@ def persist_feature_set(
             "prediction_mode": mode.value if mode is not None else None,
             "scheduled_event_time_at_cutoff": scheduled_event_time_at_cutoff,
         }
+        if existing.artifact_content_hash is not None:
+            immutable_fields["artifact_content_hash"] = artifact_content_hash
         for field_name, expected_value in immutable_fields.items():
             if getattr(existing, field_name) != expected_value:
                 raise ValueError(
@@ -643,6 +700,7 @@ def persist_feature_set(
         feature_payload=feature_payload,
         prediction_mode=mode.value if mode is not None else None,
         scheduled_event_time_at_cutoff=scheduled_event_time_at_cutoff,
+        artifact_content_hash=artifact_content_hash,
     )
     session.add(item)
     session.flush()
@@ -1378,6 +1436,11 @@ def activate_model_version(
     model = session.get(ModelVersion, (model_id, model_version))
     if model is None:
         raise ValueError(f"model version {model_id}/{model_version} does not exist")
+    if (
+        is_evidence_dict(model.training_data_reference)
+        and model.training_data_reference.get("synthetic_test_fixture") is True
+    ):
+        raise ValueError("synthetic training evidence cannot be activated")
     family = session.get(ModelFamily, model_id)
     if (
         family is None

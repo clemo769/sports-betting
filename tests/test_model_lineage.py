@@ -431,6 +431,21 @@ def test_activation_requires_a_passed_evaluation_and_tracks_family_pointer():
     passed = ModelEvaluation(**evaluation_values(model_id, model_version, run_id, status="passed"))
     passed.identity_status = "verified"
     session.lookup[(ModelEvaluation, passed.evaluation_id)] = passed
+    model.training_data_reference = {
+        **model.training_data_reference,
+        "synthetic_test_fixture": True,
+    }
+    with pytest.raises(ValueError, match="synthetic training evidence"):
+        activate_model_version(
+            session,
+            model_id=model_id,
+            model_version=model_version,
+            evaluation_id=passed.evaluation_id,
+            activated_at=datetime.now(timezone.utc),
+            activation_reason="synthetic test activation must fail",
+        )
+
+    model.training_data_reference.pop("synthetic_test_fixture")
     active = activate_model_version(
         session,
         model_id=model_id,

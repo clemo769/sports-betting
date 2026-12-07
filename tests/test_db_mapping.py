@@ -39,6 +39,7 @@ def test_orm_metadata_covers_all_migrated_domain_tables():
         "capture_run",
         "prediction_attempt",
         "prediction_settlement",
+        "prediction_evaluation",
         "model_promotion_decision",
     }
 

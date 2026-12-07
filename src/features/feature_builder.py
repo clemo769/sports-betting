@@ -646,6 +646,8 @@ if __name__ == "__main__":
     parser.add_argument("--feature-version", default=None)
     parser.add_argument("--schema-version", default=None)
     parser.add_argument("--feature-generation-version", default=None)
+    parser.add_argument("--market-key", default="market_1_ou_25")
+    parser.add_argument("--handicap-line", type=float, default=None)
     args = parser.parse_args()
     if args.prediction_mode is None:
         if any((args.prediction_cutoffs, args.database_url, args.feature_version,
@@ -676,6 +678,8 @@ if __name__ == "__main__":
                 feature_version=args.feature_version,
                 schema_version=args.schema_version,
                 feature_generation_version=args.feature_generation_version,
+                market_key=args.market_key,
+                handicap_line=args.handicap_line,
                 database_url=args.database_url,
                 league=args.league,
                 season=args.season,

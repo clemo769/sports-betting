@@ -133,6 +133,12 @@ def test_test_segment_is_not_used_for_fitting_or_early_stopping(monkeypatch):
     assert set(calls["predicted_keys"]).isdisjoint(calls["eval_keys"][0][1])
     assert calls["parameters"]["seed"] == 13
     assert metrics["log_loss"] == 0.6931471805599453
+    assert metrics["selected_validation_candidate"] == "training_frequency_baseline"
+    assert not metrics["promotion_eligible"]
+    assert metrics["test_candidate_metrics"]["class_distribution"]
+    assert metrics["test_training_frequency_baseline_metrics"]["log_loss"] == pytest.approx(
+        metrics["test_training_frequency_baseline_log_loss"]
+    )
 
 
 def test_strict_multiclass_market_uses_contract_class_order_and_objective(monkeypatch, tmp_path):
@@ -295,7 +301,7 @@ def test_strict_train_persists_content_addressed_dataset_config_and_unique_artif
         assert len(registrations) == 1
         assert registrations[0]["evaluation_record"]["evaluation_status"] == "failed"
         assert registrations[0]["evaluation_record"]["evaluation_configuration"]["promotion_eligibility"] == (
-            "not_established_missing_baseline_and_uncertainty"
+            "failed_or_insufficient_paired_test_evidence"
         )
         assert registrations[0]["training_data_reference"]["market_identity_sha256"] == market_definition.identity_sha256
         assert registrations[0]["evaluation_record"]["evaluation_data_reference"]["market_identity_sha256"] == market_definition.identity_sha256
@@ -303,3 +309,52 @@ def test_strict_train_persists_content_addressed_dataset_config_and_unique_artif
         assert registrations[0]["evaluation_record"]["evaluation_dataset_sha256"] == run["evaluation_dataset_sha256"]
     else:
         assert not registrations
+
+
+def test_required_market_training_reports_ineligibility_per_market_and_continues(monkeypatch, tmp_path):
+    from scripts import train_required_markets
+
+    calls = []
+
+    def build_dataset(path, **kwargs):
+        calls.append(("build", kwargs["market_key"]))
+        if kwargs["market_key"] == "market_2_1x2":
+            raise ValueError("no strict-eligible 1X2 labels")
+        return pd.DataFrame({"market_key": [kwargs["market_key"]]})
+
+    def train_market(path, labels, output, **kwargs):
+        calls.append(("train", path.parent.name))
+        return {
+            "registered": False,
+            "dataset_sha256": "a" * 64,
+            "artifact_content_hash": "b" * 64,
+            "training_run_id": uuid4(),
+            "evaluation_metrics": {"selected_validation_candidate": "training_frequency_baseline"},
+        }
+
+    monkeypatch.setattr(train_required_markets, "build_as_of_training_dataset_from_database", build_dataset)
+    monkeypatch.setattr(train_required_markets, "train", train_market)
+
+    report = train_required_markets.run_required_market_training(
+        prediction_cutoffs={"fixture": datetime(2026, 12, 1, tzinfo=timezone.utc)},
+        label_cutoff="2026-12-02T00:00:00Z",
+        feature_version="elo-form-v1",
+        schema_version="feature-schema-v1",
+        feature_generation_version="test-build-v1",
+        output_dir=tmp_path / "strict-runs",
+        markets=("market_1_ou_25", "market_2_1x2"),
+    )
+
+    assert report["markets"]["market_1_ou_25"]["status"] == "trained_unregistered"
+    assert report["markets"]["market_2_1x2"]["status"] == "ineligible_or_failed"
+    assert report["markets"]["market_2_1x2"]["error"] == "no strict-eligible 1X2 labels"
+    assert report["summary"] == {
+        "registered": 0,
+        "trained_unregistered": 1,
+        "ineligible_or_failed": 1,
+    }
+    assert calls == [
+        ("build", "market_1_ou_25"),
+        ("train", "market_1_ou_25"),
+        ("build", "market_2_1x2"),
+    ]

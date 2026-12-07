@@ -889,7 +889,9 @@ class PredictionAttempt(Base):
         CheckConstraint("status NOT IN ('qualified', 'unqualified') OR prediction_id IS NOT NULL", name="ck_prediction_attempt_valid_decision_has_prediction"),
         CheckConstraint("status NOT IN ('abstained', 'unavailable') OR prediction_id IS NULL", name="ck_prediction_attempt_no_prediction_for_abstention"),
         ForeignKeyConstraint(["prediction_id"], ["prediction.prediction_id"], name="fk_prediction_attempt_prediction"),
+        ForeignKeyConstraint(["model_id", "model_version"], ["model.model_id", "model.model_version"], name="fk_prediction_attempt_model_version"),
         UniqueConstraint("match_id", "market_identity_sha256", "prediction_mode", "prediction_cutoff", "attempt_revision", name="uq_prediction_attempt_context_revision"),
+        CheckConstraint("(model_id IS NULL AND model_version IS NULL) OR (model_id IS NOT NULL AND model_version IS NOT NULL)", name="ck_prediction_attempt_model_version_pair"),
         Index("ix_prediction_attempt_match_cutoff", "match_id", text("prediction_cutoff DESC")),
         Index("ix_prediction_attempt_market_status", "market_identity_sha256", "status"),
     )
@@ -907,6 +909,44 @@ class PredictionAttempt(Base):
     criteria: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     reasons: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
     uncertainty: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    model_id: Mapped[UUID | None] = mapped_column(PostgreSQLUUID(as_uuid=True))
+    model_version: Mapped[str | None] = mapped_column(Text)
+    ranking_score: Mapped[Decimal | None] = mapped_column(Numeric)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP"))
+
+
+class PredictionEvaluation(Base):
+    __tablename__ = "prediction_evaluation"
+    __table_args__ = (
+        ForeignKeyConstraint(["model_id", "model_version"], ["model.model_id", "model.model_version"], name="fk_prediction_evaluation_model_version"),
+        ForeignKeyConstraint(["market_identity_sha256"], ["market_definition.identity_sha256"], name="fk_prediction_evaluation_market_definition"),
+        CheckConstraint("prediction_mode IN ('STRICT_PRE_MATCH', 'RETROSPECTIVE_RESEARCH')", name="ck_prediction_evaluation_mode"),
+        CheckConstraint("evaluation_status IN ('passed', 'failed', 'insufficient_data')", name="ck_prediction_evaluation_status"),
+        CheckConstraint("evaluation_period_start <= evaluation_period_end", name="ck_prediction_evaluation_period_order"),
+        CheckConstraint("evaluation_sha256 ~ '^[0-9a-f]{64}$'", name="ck_prediction_evaluation_sha256"),
+        CheckConstraint("jsonb_typeof(evaluation_data_reference) = 'object'", name="ck_prediction_evaluation_reference_object"),
+        CheckConstraint("jsonb_typeof(metrics) = 'object'", name="ck_prediction_evaluation_metrics_object"),
+        CheckConstraint("jsonb_typeof(baseline_metrics) = 'object'", name="ck_prediction_evaluation_baseline_object"),
+        CheckConstraint("jsonb_typeof(comparison) = 'object'", name="ck_prediction_evaluation_comparison_object"),
+        UniqueConstraint("evaluation_sha256", name="uq_prediction_evaluation_sha256"),
+        Index("ix_prediction_evaluation_model_created_at", "model_id", "model_version", text("created_at DESC")),
+        Index("ix_prediction_evaluation_market_period", "market_identity_sha256", "evaluation_period_start", "evaluation_period_end"),
+    )
+
+    evaluation_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), primary_key=True)
+    model_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
+    model_version: Mapped[str] = mapped_column(Text, nullable=False)
+    market_identity_sha256: Mapped[str] = mapped_column(CHAR(64), nullable=False)
+    prediction_mode: Mapped[str] = mapped_column(Text, nullable=False)
+    evaluation_period_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    evaluation_period_end: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    evaluation_sha256: Mapped[str] = mapped_column(CHAR(64), nullable=False)
+    evaluation_data_reference: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    metrics: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    baseline_metrics: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    comparison: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    evaluation_status: Mapped[str] = mapped_column(Text, nullable=False)
+    criteria_version: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP"))
 
 
@@ -943,6 +983,7 @@ class ModelPromotionDecision(Base):
     __table_args__ = (
         ForeignKeyConstraint(["model_id", "model_version"], ["model.model_id", "model.model_version"], name="fk_promotion_model_version"),
         ForeignKeyConstraint(["evaluation_id", "model_id", "model_version"], ["model_evaluation.evaluation_id", "model_evaluation.model_id", "model_evaluation.model_version"], name="fk_promotion_evaluation_model_version"),
+        ForeignKeyConstraint(["prediction_evaluation_id"], ["prediction_evaluation.evaluation_id"], name="fk_promotion_prediction_evaluation"),
         CheckConstraint("decision IN ('promoted', 'rejected', 'deferred')", name="ck_model_promotion_decision"),
         CheckConstraint("btrim(criteria_version) <> ''", name="ck_model_promotion_criteria_version_nonempty"),
         CheckConstraint("btrim(reason) <> ''", name="ck_model_promotion_reason_nonempty"),
@@ -954,6 +995,7 @@ class ModelPromotionDecision(Base):
     model_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
     model_version: Mapped[str] = mapped_column(Text, nullable=False)
     evaluation_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
+    prediction_evaluation_id: Mapped[UUID | None] = mapped_column(PostgreSQLUUID(as_uuid=True))
     decision: Mapped[str] = mapped_column(Text, nullable=False)
     criteria_version: Mapped[str] = mapped_column(Text, nullable=False)
     decided_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

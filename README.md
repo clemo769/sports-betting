@@ -57,7 +57,7 @@ capture capability.
 .\.venv\Scripts\python.exe -m uvicorn src.api.app:app --host 127.0.0.1 --port 8000
 ```
 
-The API documentation is available at `http://127.0.0.1:8000/docs`. Routes expose health, matches, predictions, and model versions. Prediction and model results are empty until corresponding records are persisted; evaluation and write endpoints are not implemented.
+The API documentation is available at `http://127.0.0.1:8000/docs`. Read-only routes expose health, matches, predictions, model versions, and `/upcoming-predictions`. The upcoming route reports strict attempts for all seven required markets, including unavailable and unattempted markets; it does not invent probabilities or write records.
 
 Build an evidence-aware training dataset from database-backed as-of selections. The feature cutoff file is a JSON object mapping target match UUIDs to timezone-aware prediction cutoffs; the label cutoff is a separate, explicit time at which final target results are selected:
 
@@ -66,13 +66,35 @@ Build an evidence-aware training dataset from database-backed as-of selections. 
 ```
 
 Train and optionally register only from that evidence-aware artifact. `DATABASE_URL` may be supplied in the environment or `.env` file. Each registered run receives a new training-run UUID. The current single-model evaluation is recorded as `failed` for promotion because it does not establish a baseline comparison and uncertainty; finite metrics alone do not qualify a model.
-The model-lineage schema must already be at Alembic head `0007_model_lineage`; training does not apply migrations.
+The schema must already be at the repository Alembic head before training; training does not apply migrations. The current head is `0011_prediction_evaluation`.
 
 ```powershell
 .\.venv\Scripts\python.exe -m src.models.train_baseline --training-data data\processed\training_dataset.parquet --register-model --model-id <model-family-uuid> --model-version <model-version> --feature-version <feature-version>
 ```
 
-The run records a structured configuration, code/runtime identity, split boundaries, dataset hash and test-only metrics. Dataset copies are content-addressed under `models/datasets/`; run reports are under `models/runs/`; registered model artifacts are version-specific under `models/artifacts/` and are never replaced with different bytes. Prediction loading verifies the stored artifact and configuration hashes. Evaluation history and the active-model selector are separate records; a passing evaluation does not activate a version automatically.
+The run records a structured configuration, code/runtime identity, split boundaries, dataset hash and test-only metrics. Dataset copies are content-addressed under `models/datasets/`; run reports are under `models/runs/`; registered model artifacts are version-specific under `models/artifacts/` and are never replaced with different bytes. Prediction loading verifies the stored artifact and configuration hashes. Evaluation history and the active-model selector are separate records; a passing training evaluation does not activate a version automatically.
+
+For all seven required markets, the strict coordinator continues independently when one market is ineligible. It only registers models when explicitly supplied market-to-family IDs and a version:
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.train_required_markets --prediction-cutoffs data\processed\prediction_cutoffs.json --label-cutoff 2026-11-09T23:59:59Z --feature-version <feature-version> --schema-version <schema-version> --feature-generation-version <build-id> --output-dir models\strict_market_runs
+```
+
+Generate strict upcoming attempts from the active model per market, append settlements from persisted result observations, and persist online evaluation evidence against the registered training-frequency baseline:
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.predict_upcoming --criteria-version <version> --minimum-validation-examples 20 --maximum-validation-log-loss 1.0 --maximum-calibration-error 0.1 --minimum-feature-coverage 0.8 --minimum-source-coverage 0.8 --maximum-uncertainty 0.5
+.\.venv\Scripts\python.exe -m scripts.settle_predictions --result-observation-id <result-observation-uuid>
+.\.venv\Scripts\python.exe -m scripts.evaluate_settled_predictions --model-id <model-family-uuid> --model-version <version> --market-identity-sha256 <market-sha256> --period-start 2026-01-01T00:00:00Z --period-end 2026-12-31T23:59:59Z --minimum-final-predictions 30
+```
+
+Promoting requires both the passed training evaluation and a passed strict online prediction evaluation with sufficient final settlements and a positive paired event-group bootstrap lower bound. Rejected and deferred decisions retain their evidence without activating the model:
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.promote_model --model-id <model-family-uuid> --model-version <version> --training-evaluation-id <training-evaluation-uuid> --prediction-evaluation-id <prediction-evaluation-uuid> --decision promoted --reason <reason>
+```
+
+Synthetic integration evidence is not production-eligible. When no genuine strict dataset or evaluation is available, models remain inactive and online attempts are reported as unavailable.
 
 Use `--random-seed` to select and record a reproducible seed. The legacy CSV/Parquet join is available only with `--legacy-exploratory`; it writes separately named artifacts, is marked `LEGACY_EXPLORATORY_NOT_EVIDENCE_SAFE`, and cannot be registered as a model.
 

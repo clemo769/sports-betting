@@ -7,6 +7,8 @@ import httpx
 
 from src.api import app as api_module
 from src.api.app import create_app
+from src.db.models import Match, PredictionAttempt
+from src.market_contracts import REQUIRED_MARKETS
 
 
 class FakeSession:
@@ -148,3 +150,79 @@ def test_model_detail_returns_404_when_absent(monkeypatch):
     response = request(create_app(factory), f"/models/{uuid4()}")
 
     assert response.status_code == 404
+
+
+def test_upcoming_predictions_returns_both_markets_and_marks_unattempted_coverage(monkeypatch):
+    fixture = match_record(uuid4())
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    fixture.event_time = datetime(2026, 1, 2, tzinfo=timezone.utc)
+
+    class UpcomingSession(FakeSession):
+        def scalars(self, statement):
+            entity = statement.column_descriptions[0].get("entity")
+            if entity is Match:
+                return [fixture]
+            if entity is PredictionAttempt:
+                return []
+            raise AssertionError(f"unexpected query entity: {entity}")
+
+        def get(self, _model, _identity):
+            return None
+
+    response = request(create_app(UpcomingSession), "/upcoming-predictions?cutoff=2026-01-01T00:00:00Z")
+
+    assert response.status_code == 200
+    payload = response.json()[0]
+    assert payload["output_mode"] == "both"
+    assert len(payload["market_attempts"]) == 7
+    assert payload["market_coverage_complete"] is False
+    assert payload["abstained"] is None
+    assert all(item["status"] == "not_attempted" for item in payload["market_attempts"])
+    assert {item["market_identity_sha256"] for item in payload["market_attempts"]} == {
+        contract.identity_sha256 for contract in REQUIRED_MARKETS.values()
+    }
+
+
+def test_upcoming_predictions_returns_persisted_unqualified_attempt_reason():
+    fixture = match_record(uuid4())
+    fixture.event_time = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    contract = next(iter(REQUIRED_MARKETS.values()))
+    attempt = SimpleNamespace(
+        attempt_id=uuid4(),
+        match_id=fixture.match_id,
+        sport_code="football",
+        market_identity_sha256=contract.identity_sha256,
+        prediction_mode="STRICT_PRE_MATCH",
+        prediction_cutoff=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        attempt_revision=1,
+        status="unavailable",
+        prediction_id=None,
+        criteria_version="policy-v1",
+        criteria={"version": "policy-v1"},
+        reasons=["eligible_strict_model_missing"],
+        uncertainty={},
+        model_id=None,
+        model_version=None,
+        ranking_score=None,
+    )
+
+    class UpcomingSession(FakeSession):
+        def scalars(self, statement):
+            entity = statement.column_descriptions[0].get("entity")
+            if entity is Match:
+                return [fixture]
+            if entity is PredictionAttempt:
+                return [attempt]
+            raise AssertionError(f"unexpected query entity: {entity}")
+
+        def get(self, _model, _identity):
+            return None
+
+    response = request(create_app(UpcomingSession), "/upcoming-predictions?cutoff=2026-01-01T00:00:00Z")
+
+    assert response.status_code == 200
+    payload = response.json()[0]
+    failed = next(item for item in payload["market_attempts"] if item["market_identity_sha256"] == contract.identity_sha256)
+    assert failed["status"] == "unavailable"
+    assert failed["reasons"] == ["eligible_strict_model_missing"]
+    assert len(payload["qualified_markets"]) == 0

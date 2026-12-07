@@ -481,6 +481,9 @@ def validate_training_dataset(dataset: pd.DataFrame) -> pd.DataFrame:
             feature_sources_by_id[source_id] = source
             if source.get("availability_status") != "verified":
                 raise ValueError(f"training row {match_id} feature source availability is not verified")
+            capture_evidence = source.get("capture_evidence")
+            if is_evidence_dict(capture_evidence) and capture_evidence.get("synthetic_test_fixture") is True:
+                raise ValueError(f"training row {match_id} contains synthetic source evidence")
             if _timestamp(source.get("source_available_at"), "feature source available_at") > cutoff:
                 raise ValueError(f"training row {match_id} uses a source unavailable at prediction cutoff")
             revision_evidence = source.get("revision_evidence")
@@ -757,6 +760,8 @@ def build_as_of_training_dataset_from_database(
     feature_version: str,
     schema_version: str,
     feature_generation_version: str,
+    market_key: str = "market_1_ou_25",
+    handicap_line: float | None = None,
     database_url: str | None = None,
     league: str | None = None,
     season: str | None = None,
@@ -790,6 +795,8 @@ def build_as_of_training_dataset_from_database(
                 feature_version=feature_version,
                 schema_version=schema_version,
                 feature_generation_version=feature_generation_version,
+                market_key=market_key,
+                handicap_line=handicap_line,
             )
             out_path.parent.mkdir(parents=True, exist_ok=True)
             parquet_buffer = BytesIO()

@@ -5,6 +5,7 @@ import pandas as pd
 
 from src.db.as_of import AsOfSelectionService
 from src.db.models import Match
+from src.features import training_data as training_data_module
 from src.features.training_data import build_as_of_training_dataset
 from src.temporal import PredictionMode
 
@@ -66,6 +67,63 @@ def _build_training_dataset(target_match, service, prediction_cutoff, label_cuto
         schema_version="feature-schema-v1",
         feature_generation_version="test-build",
     )
+
+
+def test_database_training_builder_forwards_market_and_handicap_line(monkeypatch, tmp_path):
+    calls = {}
+    target = object()
+
+    class FakeSessionContext:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    class FakeEngine:
+        def dispose(self):
+            calls["disposed"] = True
+
+    class FakeFactory:
+        kw = {"bind": FakeEngine()}
+
+        def __call__(self):
+            return FakeSessionContext()
+
+    class FakeMatchRepository:
+        def __init__(self, _session):
+            pass
+
+        def list(self, **_kwargs):
+            return [target]
+
+    monkeypatch.setattr(training_data_module, "create_session_factory", lambda _url: FakeFactory())
+    monkeypatch.setattr(training_data_module, "MatchRepository", FakeMatchRepository)
+    monkeypatch.setattr(training_data_module, "AsOfSelectionRepository", lambda session: session)
+    monkeypatch.setattr(training_data_module, "AsOfSelectionService", lambda repository: repository)
+    monkeypatch.setattr(
+        training_data_module,
+        "build_as_of_training_dataset",
+        lambda matches, **kwargs: calls.update(matches=matches, **kwargs) or pd.DataFrame({"market_key": [kwargs["market_key"]]}),
+    )
+    monkeypatch.setattr(training_data_module, "write_immutable_bytes", lambda *_args: None)
+
+    dataset = training_data_module.build_as_of_training_dataset_from_database(
+        tmp_path / "strict.parquet",
+        prediction_cutoffs={"fixture": datetime(2026, 12, 1, tzinfo=timezone.utc)},
+        label_cutoff=datetime(2026, 12, 2, tzinfo=timezone.utc),
+        feature_version="elo-form-v1",
+        schema_version="feature-schema-v1",
+        feature_generation_version="test-build-v1",
+        market_key="market_5_ah",
+        handicap_line=0.5,
+        database_url="unused-test-url",
+    )
+
+    assert dataset.loc[0, "market_key"] == "market_5_ah"
+    assert calls["market_key"] == "market_5_ah"
+    assert calls["handicap_line"] == 0.5
+    assert calls["disposed"]
 
 
 def test_target_metadata_can_be_resolved_retrospectively():

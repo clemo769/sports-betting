@@ -22,6 +22,8 @@ from src.db.ingestion import (
     persist_market_definition,
     persist_model_evaluation,
     persist_model_version,
+    persist_feature_set,
+    persist_prediction,
     persist_prediction_batch,
     persist_training_run,
 )
@@ -34,6 +36,9 @@ from src.db.models import (
     ModelFamily,
     ModelVersion,
     Prediction,
+    PredictionAttempt,
+    PredictionEvaluation,
+    PredictionSettlement,
     ResultObservation,
     SourceRecord,
     TrainingRun,
@@ -50,7 +55,16 @@ from src.models.training_configuration import (
     TRAINING_CONFIGURATION_VERSION,
     TrainingConfiguration,
 )
+from src.db.lifecycle import (
+    PredictionEvaluationCriteria,
+    evaluate_and_persist_market_predictions,
+    persist_prediction_settlement,
+    persist_qualification_decision,
+)
 from src.models import train_baseline
+from src.prediction_service import generate_upcoming_predictions
+from src.qualification import QualificationCriteria, QualificationDecision
+from src.market_contracts import REQUIRED_MARKETS
 from src.market_identity import MarketDefinition
 from src.normalization.team_aliases import team_identity_evidence
 from src.source_evidence import build_source_row_evidence
@@ -58,7 +72,7 @@ from src.temporal import PredictionMode
 
 
 TEST_DATABASE_NAME = "sports_predictions_test"
-EXPECTED_MIGRATION_HEAD = "0010_prediction_lifecycle"
+EXPECTED_MIGRATION_HEAD = "0011_prediction_evaluation"
 MARKET_DEFINITION = MarketDefinition(
     sport_code="football",
     market_code="OVER_UNDER_GOALS",
@@ -72,6 +86,84 @@ def _assert_test_database(session: Session) -> None:
         raise AssertionError(
             f"Refusing PostgreSQL test operation on unexpected database {database_name!r}"
         )
+
+
+def test_upcoming_prediction_persists_unavailable_attempts_for_seven_markets(postgres_test_engine):
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    scheduled_id = uuid4()
+    cancelled_id = uuid4()
+    match_ids = [scheduled_id, cancelled_id]
+    attempts_written = False
+    created_market_ids = []
+    criteria = QualificationCriteria(
+        version="integration-qualification-v1",
+        minimum_validation_examples=20,
+        maximum_validation_log_loss=1.0,
+        maximum_calibration_error=0.1,
+        minimum_feature_coverage=0.8,
+        minimum_source_coverage=0.8,
+        maximum_uncertainty=0.5,
+    )
+    try:
+        with Session(postgres_test_engine) as session:
+            _assert_test_database(session)
+            for contract in REQUIRED_MARKETS.values():
+                if session.get(StoredMarketDefinition, contract.identity_sha256) is None:
+                    created_market_ids.append(contract.identity_sha256)
+                persist_market_definition(session, contract.definition)
+            session.add_all([
+                Match(
+                    match_id=scheduled_id,
+                    sport="football",
+                    league="integration",
+                    season="integration",
+                    home_team=f"Home {scheduled_id.hex[:8]}",
+                    away_team=f"Away {scheduled_id.hex[:8]}",
+                    event_time=now + timedelta(days=2),
+                    status="scheduled",
+                    created_at=now,
+                    updated_at=now,
+                ),
+                Match(
+                    match_id=cancelled_id,
+                    sport="football",
+                    league="integration",
+                    season="integration",
+                    home_team=f"Home {cancelled_id.hex[:8]}",
+                    away_team=f"Away {cancelled_id.hex[:8]}",
+                    event_time=now + timedelta(days=3),
+                    status="cancelled",
+                    created_at=now,
+                    updated_at=now,
+                ),
+            ])
+            session.flush()
+            outputs = generate_upcoming_predictions(session, criteria=criteria, predicted_at=now)
+            attempts = list(session.query(PredictionAttempt).filter_by(match_id=scheduled_id))
+            cancelled_attempts = list(session.query(PredictionAttempt).filter_by(match_id=cancelled_id))
+            assert len(outputs) == 1
+            assert outputs[0].match_id == scheduled_id
+            assert len(attempts) == 7
+            assert cancelled_attempts == []
+            assert all(item.status == "unavailable" for item in attempts)
+            assert all(item.reasons == ["eligible_strict_model_missing"] for item in attempts)
+            assert all(item.prediction_id is None and item.model_id is None for item in attempts)
+            assert {item.market_identity_sha256 for item in attempts} == {
+                contract.identity_sha256 for contract in REQUIRED_MARKETS.values()
+            }
+            attempts_written = True
+            session.commit()
+    finally:
+        with Session(postgres_test_engine) as cleanup:
+            _assert_test_database(cleanup)
+            if attempts_written:
+                cleanup.execute(delete(PredictionAttempt).where(PredictionAttempt.match_id.in_(match_ids)))
+            cleanup.execute(delete(Match).where(Match.match_id.in_(match_ids)))
+            if created_market_ids:
+                cleanup.execute(delete(StoredMarketDefinition).where(
+                    StoredMarketDefinition.identity_sha256.in_(created_market_ids)
+                ))
+            cleanup.commit()
 
 
 def _training_lineage_values(
@@ -1298,3 +1390,404 @@ def test_postgres_training_registration_preserves_market_and_blocks_unqualified_
             training_run_ids=[training_run_id],
             market_identity_ids=[MARKET_DEFINITION.identity_sha256] if registered and market_created else [],
         )
+
+
+def test_postgres_settlement_correction_and_online_evaluation_persisted(
+    postgres_test_engine, tmp_path, monkeypatch
+):
+    contract = REQUIRED_MARKETS["over_under_goals_full_time_2_5"]
+    model_id, training_run_id, training_evaluation_id = uuid4(), uuid4(), uuid4()
+    match_id, source_id, observation_id = uuid4(), uuid4(), uuid4()
+    correction_source_id, correction_observation_id = uuid4(), uuid4()
+    feature_set_id, prediction_id, attempt_id = uuid4(), uuid4(), uuid4()
+    model_version = "settlement-evaluation-integration-v1"
+    dataset_path = tmp_path / "settlement-training.parquet"
+    dataset_path.write_bytes(b"synthetic settlement evaluation dataset")
+    artifact_path = tmp_path / "settlement-model.json"
+    artifact_path.write_bytes(b"synthetic settlement evaluation model")
+    lineage = _training_lineage_values(
+        training_run_id=training_run_id,
+        dataset_path=dataset_path,
+        artifact_path=artifact_path,
+        feature_version="elo-form-v1",
+        schema_version="feature-schema-v1",
+        feature_generation_version="integration-test",
+    )
+    configuration = dict(lineage["configuration_reference"]["configuration"])
+    configuration["target_definition"] = {
+        **configuration["target_definition"],
+        "market_identity_sha256": contract.identity_sha256,
+    }
+    configuration["feature_contracts"] = {
+        **configuration["feature_contracts"],
+        "market_identity_sha256": contract.identity_sha256,
+    }
+    configuration_sha256 = hashlib.sha256(
+        json.dumps(configuration, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    lineage["configuration_reference"] = {
+        "configuration": configuration,
+        "configuration_sha256": configuration_sha256,
+    }
+    lineage["training_data_reference"].update({
+        "training_configuration_sha256": configuration_sha256,
+        "market_identity_sha256": contract.identity_sha256,
+        "market_definition": contract.definition.canonical_identity(),
+    })
+    lineage["training_data_reference"]["synthetic_test_fixture"] = True
+    monkeypatch.setattr(
+        "src.db.ingestion.resolve_local_artifact_uri",
+        lambda uri: {lineage["dataset_uri"]: dataset_path, lineage["artifact_uri"]: artifact_path}[uri],
+    )
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    event_time = now - timedelta(days=1)
+    prediction_cutoff = event_time - timedelta(days=1)
+    market_created = False
+    try:
+        with Session(postgres_test_engine) as session:
+            with session.begin():
+                _assert_test_database(session)
+                market_created = session.get(StoredMarketDefinition, contract.identity_sha256) is None
+                persist_market_definition(session, contract.definition)
+                persist_training_run(
+                    session,
+                    training_run_id=training_run_id,
+                    training_data_reference=lineage["training_data_reference"],
+                    configuration_reference=lineage["configuration_reference"],
+                    configuration_sha256=lineage["configuration_reference"]["configuration_sha256"],
+                    started_at=now - timedelta(days=3),
+                    finished_at=now - timedelta(days=2),
+                    market_identity_sha256=contract.identity_sha256,
+                )
+                model = persist_model_version(
+                    session,
+                    model_id=model_id,
+                    model_version=model_version,
+                    model_type="xgboost",
+                    feature_version="elo-form-v1",
+                    training_run_id=training_run_id,
+                    training_data_reference=lineage["training_data_reference"],
+                    artifact_reference=lineage["artifact_uri"],
+                    configuration_reference=lineage["configuration_reference"],
+                    artifact_content_hash=lineage["artifact_content_hash"],
+                    feature_schema_version="feature-schema-v1",
+                    market_identity_sha256=contract.identity_sha256,
+                )
+                evaluation_data_reference = {
+                    "dataset_sha256": "f" * 64,
+                    "training_dataset_sha256": lineage["dataset_sha256"],
+                    "market_identity_sha256": contract.identity_sha256,
+                }
+                persist_model_evaluation(
+                    session,
+                    evaluation_id=training_evaluation_id,
+                    model_id=model_id,
+                    model_version=model_version,
+                    training_run_id=training_run_id,
+                    artifact_content_hash=lineage["artifact_content_hash"],
+                    training_dataset_sha256=lineage["dataset_sha256"],
+                    evaluation_dataset_sha256="f" * 64,
+                    evaluation_data_reference=evaluation_data_reference,
+                    evaluation_period_start=now - timedelta(days=30),
+                    evaluation_period_end=now - timedelta(days=2),
+                    split_policy={
+                        "early_stopping_dataset": "validation",
+                        "final_metrics_dataset": "test_only",
+                    },
+                    metrics={"training_frequency_baseline_probabilities": [0.5, 0.5]},
+                    evaluation_configuration={"final_holdout_only": True},
+                    feature_contracts={
+                        "feature_versions": ["elo-form-v1"],
+                        "schema_versions": ["feature-schema-v1"],
+                    },
+                    evaluation_status="passed",
+                    market_identity_sha256=contract.identity_sha256,
+                )
+                assert model.training_data_reference["synthetic_test_fixture"] is True
+
+        match = _make_match(
+            match_id,
+            league="integration",
+            season="integration",
+            event_time=event_time,
+            home_team=f"Home {match_id.hex[:8]}",
+            away_team=f"Away {match_id.hex[:8]}",
+            status="completed",
+            completed_at=now,
+        )
+        source = _make_source(
+            source_id,
+            match_id,
+            source="football-data.co.uk",
+            source_id=f"evaluation-result-{match_id.hex}",
+            available_at=None,
+            basis=None,
+            ingest_at=now,
+        )
+        observation = ResultObservation(
+            result_observation_id=observation_id,
+            match_id=match_id,
+            source_record_id=source_id,
+            result_data={"home_goals": 1, "away_goals": 0},
+            observed_at=now,
+            observation_status="observed",
+        )
+        _seed_rows(postgres_test_engine, [match], [source], [observation])
+
+        with Session(postgres_test_engine) as session:
+            with session.begin():
+                _assert_test_database(session)
+                target_metadata = {
+                    "match_id": str(match_id),
+                    "availability_status": "verified",
+                    "fields": {
+                        "scheduled_event_time": {
+                            "value": event_time.isoformat(),
+                            "status": "source_row_evidence",
+                            "evidence": [],
+                        }
+                    },
+                }
+                selection_identity = {
+                    "match_id": str(match_id),
+                    "prediction_mode": PredictionMode.STRICT_PRE_MATCH.value,
+                    "prediction_cutoff": prediction_cutoff.isoformat(),
+                    "scheduled_event_time_at_cutoff": event_time.isoformat(),
+                    "target_match_metadata": target_metadata,
+                    "prior_match_metadata": [],
+                    "result_finality_evidence": [],
+                    "source_availability_evidence": [],
+                    "source_record_ids": [],
+                    "result_observation_ids": [],
+                    "source_snapshot_ids": [],
+                }
+                selection_hash = hashlib.sha256(
+                    json.dumps(selection_identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                ).hexdigest()
+                source_reference = {
+                    "snapshot_id": f"asof-selection-sha256:{selection_hash}",
+                    "prediction_mode": PredictionMode.STRICT_PRE_MATCH.value,
+                    "prediction_cutoff": prediction_cutoff.isoformat(),
+                    "scheduled_event_time_at_cutoff": event_time.isoformat(),
+                    "source_record_ids": [],
+                    "snapshot_ids": [],
+                    "result_observation_ids": [],
+                    "source_availability_evidence": [],
+                    "target_match_metadata": target_metadata,
+                    "prior_match_metadata": [],
+                    "result_finality_evidence": [],
+                }
+                persist_feature_set(
+                    session,
+                    feature_set_id=feature_set_id,
+                    match_id=match_id,
+                    prediction_cutoff=prediction_cutoff,
+                    feature_version="elo-form-v1",
+                    feature_generation_version="integration-test",
+                    source_data_reference=source_reference,
+                    schema_version="feature-schema-v1",
+                    feature_payload={
+                        "home_elo": 1500.0,
+                        "away_elo": 1490.0,
+                        "home_form_last3": 1.0,
+                        "away_form_last3": 1.0,
+                    },
+                    prediction_mode=PredictionMode.STRICT_PRE_MATCH,
+                    scheduled_event_time_at_cutoff=event_time,
+                )
+                persist_prediction(
+                    session,
+                    prediction_id=prediction_id,
+                    match_id=match_id,
+                    feature_set_id=feature_set_id,
+                    model_id=model_id,
+                    model_version=model_version,
+                    feature_version="elo-form-v1",
+                    prediction_cutoff=prediction_cutoff,
+                    predicted_at=prediction_cutoff + timedelta(minutes=5),
+                    prediction="under",
+                    probabilities={"under": 0.8, "over": 0.2},
+                    confidence=0.8,
+                    status="generated",
+                    prediction_mode=PredictionMode.STRICT_PRE_MATCH,
+                    market_identity_sha256=contract.identity_sha256,
+                    sport_code="football",
+                )
+                decision = QualificationDecision(
+                    market_identity_sha256=contract.identity_sha256,
+                    status="qualified",
+                    qualified=True,
+                    reasons=(),
+                    uncertainty={},
+                    criteria_version="integration-qualification-v1",
+                    model_id=str(model_id),
+                    model_version=model_version,
+                    prediction={"prediction_id": str(prediction_id)},
+                    ranking_score=0.1,
+                )
+                persist_qualification_decision(
+                    session,
+                    attempt_id=attempt_id,
+                    match_id=match_id,
+                    market_identity_sha256=contract.identity_sha256,
+                    prediction_mode=PredictionMode.STRICT_PRE_MATCH.value,
+                    prediction_cutoff=prediction_cutoff,
+                    attempt_revision=1,
+                    decision=decision,
+                    criteria={"version": "integration-qualification-v1"},
+                    prediction_id=prediction_id,
+                )
+                first_settlement = persist_prediction_settlement(
+                    session,
+                    settlement_id=uuid4(),
+                    prediction_id=prediction_id,
+                    result_observation_id=observation_id,
+                )
+                assert first_settlement.settlement_status == "final"
+
+        correction_observed_at = now + timedelta(seconds=1)
+        correction_source = _make_source(
+            correction_source_id,
+            match_id,
+            source="football-data.co.uk",
+            source_id=f"evaluation-correction-{match_id.hex}",
+            available_at=None,
+            basis=None,
+            ingest_at=correction_observed_at,
+        )
+        correction_raw_row = {
+            "Date": event_time.date().isoformat(),
+            "Time": event_time.strftime("%H:%M"),
+            "HomeTeam": f"Home {match_id.hex[:8]}",
+            "AwayTeam": f"Away {match_id.hex[:8]}",
+            "FTHG": "2",
+            "FTAG": "2",
+        }
+        correction_snapshot_hash = hashlib.sha256(
+            json.dumps(correction_raw_row, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        correction_snapshot_id = f"integration-correction:{correction_snapshot_hash}"
+        correction_source.raw_reference = json.dumps({
+            "source_snapshot_id": correction_snapshot_id,
+            "source_snapshot_sha256": correction_snapshot_hash,
+            "source_row_evidence": build_source_row_evidence(
+                source="football-data.co.uk",
+                legacy_source_id=correction_source.source_id,
+                snapshot_id=correction_snapshot_id,
+                snapshot_sha256=correction_snapshot_hash,
+                source_repository="test/integration",
+                source_file_path="correction.json",
+                filename="correction.json",
+                row_locator={"type": "integration-correction", "value": str(correction_source_id)},
+                raw_row_content=correction_raw_row,
+                availability={"status": "unknown", "basis": None, "available_at": None},
+                logical_identity_unavailable_reason="integration correction fixture",
+            ),
+        }, sort_keys=True)
+        correction_result_data = {
+            "home_goals": 2,
+            "away_goals": 2,
+            "observation_time_evidence": capture_observation_time(correction_observed_at),
+        }
+        correction_result_data["result_finality"] = derive_provider_result_finality(
+            source=correction_source.source,
+            source_record_id=correction_source_id,
+            raw_reference=correction_source.raw_reference,
+            result_data=correction_result_data,
+        )
+        correction_observation = ResultObservation(
+            result_observation_id=correction_observation_id,
+            match_id=match_id,
+            source_record_id=correction_source_id,
+            result_data=correction_result_data,
+            observed_at=correction_observed_at,
+            observation_status="observed",
+        )
+        with Session(postgres_test_engine) as session:
+            with session.begin():
+                _assert_test_database(session)
+                session.add(correction_source)
+                session.flush()
+                session.add(correction_observation)
+        with Session(postgres_test_engine) as session:
+            with session.begin():
+                _assert_test_database(session)
+                corrected = persist_prediction_settlement(
+                    session,
+                    settlement_id=uuid4(),
+                    prediction_id=prediction_id,
+                    result_observation_id=correction_observation_id,
+                )
+                revisions = list(session.query(PredictionSettlement).filter_by(
+                    prediction_id=prediction_id
+                ).order_by(PredictionSettlement.settlement_revision))
+                assert corrected.settlement_status == "corrected"
+                assert [row.settlement_revision for row in revisions] == [1, 2]
+                assert [row.settlement_status for row in revisions] == ["final", "corrected"]
+
+        with Session(postgres_test_engine) as session:
+            with session.begin():
+                _assert_test_database(session)
+                online_evaluation = evaluate_and_persist_market_predictions(
+                    session,
+                    model_id=model_id,
+                    model_version=model_version,
+                    market_identity_sha256=contract.identity_sha256,
+                    prediction_mode=PredictionMode.STRICT_PRE_MATCH.value,
+                    evaluation_period_start=now - timedelta(days=7),
+                    evaluation_period_end=now + timedelta(days=1),
+                    criteria=PredictionEvaluationCriteria(
+                        version="integration-online-v1",
+                        minimum_final_predictions=2,
+                        bootstrap_repetitions=20,
+                        random_seed=42,
+                    ),
+                )
+                evaluation_id = online_evaluation.evaluation_id
+                assert online_evaluation.evaluation_status == "insufficient_data"
+                assert online_evaluation.metrics["sample_count"] == 1
+                assert online_evaluation.baseline_metrics["sample_count"] == 1
+                assert online_evaluation.evaluation_data_reference["prediction_evidence"][0][
+                    "settlement_revision"
+                ] == 2
+
+        with Session(postgres_test_engine) as session:
+            _assert_test_database(session)
+            stored = session.get(PredictionEvaluation, evaluation_id)
+            assert stored is not None
+            assert stored.evaluation_status == "insufficient_data"
+            assert stored.market_identity_sha256 == contract.identity_sha256
+    finally:
+        with Session(postgres_test_engine) as cleanup:
+            with cleanup.begin():
+                _assert_test_database(cleanup)
+                cleanup.execute(delete(PredictionSettlement).where(
+                    PredictionSettlement.prediction_id == prediction_id
+                ))
+                cleanup.execute(delete(PredictionEvaluation).where(
+                    PredictionEvaluation.model_id == model_id
+                ))
+                cleanup.execute(delete(PredictionAttempt).where(
+                    PredictionAttempt.match_id == match_id
+                ))
+                cleanup.execute(delete(Prediction).where(Prediction.prediction_id == prediction_id))
+                cleanup.execute(delete(FeatureSet).where(FeatureSet.feature_set_id == feature_set_id))
+                cleanup.execute(delete(ResultObservation).where(
+                    ResultObservation.result_observation_id.in_([observation_id, correction_observation_id])
+                ))
+                cleanup.execute(delete(SourceRecord).where(
+                    SourceRecord.source_record_id.in_([source_id, correction_source_id])
+                ))
+                cleanup.execute(delete(ModelEvaluation).where(ModelEvaluation.model_id == model_id))
+                cleanup.execute(delete(ActiveModel).where(ActiveModel.model_id == model_id))
+                cleanup.execute(delete(ModelVersion).where(
+                    ModelVersion.model_id == model_id,
+                    ModelVersion.model_version == model_version,
+                ))
+                cleanup.execute(delete(ModelFamily).where(ModelFamily.model_id == model_id))
+                cleanup.execute(delete(TrainingRun).where(TrainingRun.training_run_id == training_run_id))
+                cleanup.execute(delete(Match).where(Match.match_id == match_id))
+                if market_created:
+                    cleanup.execute(delete(StoredMarketDefinition).where(
+                        StoredMarketDefinition.identity_sha256 == contract.identity_sha256
+                    ))

@@ -46,7 +46,7 @@ def generate_upcoming_predictions(
         raise ValueError("predicted_at must be timezone-aware")
     fixtures = list(session.scalars(
         select(Match)
-        .where(Match.event_time > generated_at)
+        .where(Match.status == "scheduled", Match.event_time > generated_at)
         .order_by(Match.event_time, Match.match_id)
     ))
     selector = AsOfSelectionService(AsOfSelectionRepository(session))
