@@ -116,7 +116,7 @@ def default_source_registry() -> SourceRegistry:
             adapter_entrypoint="src.ingestion.openfootball_capture",
             reliability_class="community-curated",
             provenance_class="versioned-public-repository-snapshot",
-            availability_capabilities=("repository_commit_update",),
+            availability_capabilities=("repository_commit_update", "first_observed_at_capture"),
             capture_interval=timedelta(days=1),
         ),
         SourceRegistration(
@@ -128,7 +128,7 @@ def default_source_registry() -> SourceRegistry:
             adapter_entrypoint="src.ingestion.fixture_producer",
             reliability_class="community-published-historical-data",
             provenance_class="local-file-snapshot-availability-unknown",
-            availability_capabilities=("capture_time_only",),
+            availability_capabilities=("capture_time_only", "first_observed_at_capture"),
             capture_interval=None,
         ),
     ))
@@ -201,7 +201,11 @@ class CaptureOrchestrator:
             self.verify(result)
             if status in {"succeeded", "duplicate"} and self.persist is not None:
                 try:
-                    self.persist(registration, result, artifact.records if status == "succeeded" else ())
+                    records = (
+                        _attach_capture_evidence(registration, result, artifact)
+                        if status == "succeeded" else ()
+                    )
+                    self.persist(registration, result, records)
                 except Exception as error:
                     failure_id = str(uuid4())
                     failed = {
@@ -338,3 +342,83 @@ def _normalize_lineage(lineage: Mapping[str, tuple[str, ...]] | None) -> dict[st
             raise ValueError(f"capture lineage {key} contains duplicates")
         normalized[key] = list(values)
     return normalized
+
+
+def _attach_capture_evidence(
+    registration: SourceRegistration,
+    result: CaptureResult,
+    artifact: CaptureArtifact,
+) -> tuple[dict[str, Any], ...]:
+    """Bind captured source rows to their immutable manifest and observation time."""
+    synthetic = bool(artifact.metadata.get("synthetic_test_fixture")) or any(
+        "synthetic" in value.casefold()
+        for value in (registration.reliability_class, registration.provenance_class)
+    )
+    capture_reference = {
+        "schema_version": "source-capture-evidence-v1",
+        "capture_id": result.capture_id,
+        "source_key": registration.source_key,
+        "manifest_path": str(result.manifest_path.resolve()),
+        "manifest_sha256": result.manifest_sha256,
+        "snapshot_sha256": result.snapshot_sha256,
+        "capture_observed_at": result.capture_observed_at.isoformat(),
+        "reliability_class": registration.reliability_class,
+        "provenance_class": registration.provenance_class,
+        "synthetic_test_fixture": synthetic,
+    }
+    records: list[dict[str, Any]] = []
+    for source_record in artifact.records:
+        record = dict(source_record)
+        raw_reference = record.get("raw_reference")
+        if isinstance(raw_reference, str):
+            reference = json.loads(raw_reference)
+        elif isinstance(raw_reference, Mapping):
+            reference = dict(raw_reference)
+        else:
+            reference = {}
+        row_snapshot_sha256 = (
+            record.get("source_snapshot_sha256")
+            or reference.get("source_snapshot_sha256")
+            or reference.get("snapshot_sha256")
+        )
+        if row_snapshot_sha256 is not None and row_snapshot_sha256 != result.snapshot_sha256:
+            raise ValueError("capture bytes do not match the source row snapshot SHA-256")
+        reference["capture_evidence"] = capture_reference
+        record["raw_reference"] = json.dumps(
+            reference, sort_keys=True, separators=(",", ":")
+        )
+
+        if (
+            "first_observed_at_capture" in registration.availability_capabilities
+            and record.get("availability_basis") is None
+            and record.get("source_available_ts") is None
+            and record.get("first_observed_at") is None
+        ):
+            observed_at = result.capture_observed_at.isoformat()
+            record.update({
+                "availability_basis": "first_observed",
+                "first_observed_at": observed_at,
+                "source_available_ts": observed_at,
+                "source_available_ref": f"capture-manifest-sha256:{result.manifest_sha256}",
+            })
+            row_evidence = reference.get("source_row_evidence")
+            if isinstance(row_evidence, dict):
+                availability = row_evidence.get("availability")
+                if isinstance(availability, dict):
+                    availability.update({
+                        "status": "verified",
+                        "basis": "first_observed",
+                        "available_at": observed_at,
+                        "snapshot_available_at": None,
+                        "provider_published_at": None,
+                        "available_ref": record["source_available_ref"],
+                        "interpretation": (
+                            "The application first observed these exact bytes at capture time; "
+                            "this is not provider publication time."
+                        ),
+                    })
+                    record["raw_reference"] = json.dumps(
+                        reference, sort_keys=True, separators=(",", ":")
+                    )
+        records.append(record)
+    return tuple(records)

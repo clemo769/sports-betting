@@ -10,6 +10,7 @@ from src.source_evidence import canonical_content_sha256, is_evidence_dict, is_e
 
 RESULT_FINALITY_SCHEMA = "result-finality-v1"
 OBSERVATION_TIME_SCHEMA = "result-observation-time-v1"
+SOURCE_RESULT_FINALITY_CONTRACT_SCHEMA = "source-result-finality-contract-v1"
 FINALITY_STATUSES = {"final", "non_final", "unknown"}
 
 
@@ -162,7 +163,7 @@ def derive_provider_result_finality(
             reason="versioned_source_row_evidence_missing",
             source_record_id=source_record_id,
         )
-    _, row, snapshot = source_row
+    evidence, row, snapshot = source_row
     raw_content = row.get("raw_content")
     row_hash = row.get("content_sha256")
     row_fields = _fields(raw_content)
@@ -181,12 +182,39 @@ def derive_provider_result_finality(
             else (None, None)
         )
     else:
-        return _finality_payload(
-            status="unknown",
-            reason="provider_finality_contract_unavailable",
-            source_record_id=source_record_id,
-            snapshot_row_identity=snapshot["snapshot_row_identity"],
-            row_content_sha256=row_hash,
+        adapter = evidence.get("adapter_enrichment")
+        contract = adapter.get("result_finality_contract") if is_evidence_dict(adapter) else None
+        if not is_evidence_dict(contract) or contract.get("schema_version") != SOURCE_RESULT_FINALITY_CONTRACT_SCHEMA:
+            return _finality_payload(
+                status="unknown",
+                reason="provider_finality_contract_unavailable",
+                source_record_id=source_record_id,
+                snapshot_row_identity=snapshot["snapshot_row_identity"],
+                row_content_sha256=row_hash,
+            )
+        status_field = contract.get("status_field")
+        final_value = contract.get("final_value")
+        home_score_field = contract.get("home_score_field")
+        away_score_field = contract.get("away_score_field")
+        basis = contract.get("evidence_basis")
+        if any(not isinstance(value, str) or not value.strip() for value in (
+            status_field, final_value, home_score_field, away_score_field, basis
+        )):
+            raise ValueError("source result finality contract has incomplete field declarations")
+        evidence_fields = [status_field, home_score_field, away_score_field]
+        if row_fields.get(status_field.strip().casefold()) != final_value:
+            return _finality_payload(
+                status="unknown",
+                reason="source_result_status_not_final",
+                evidence_basis=basis,
+                evidence_fields=evidence_fields,
+                source_record_id=source_record_id,
+                snapshot_row_identity=snapshot["snapshot_row_identity"],
+                row_content_sha256=row_hash,
+            )
+        scores = (
+            _goal(row_fields.get(home_score_field.strip().casefold())),
+            _goal(row_fields.get(away_score_field.strip().casefold())),
         )
 
     if scores[0] is None or scores[1] is None:

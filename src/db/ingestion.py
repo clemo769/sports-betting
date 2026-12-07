@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import math
+from pathlib import Path
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
@@ -15,6 +16,7 @@ from sqlalchemy.orm import Session
 from src.db.as_of import AsOfSelectionService
 from src.db.models import (
     ActiveModel,
+    CaptureRun,
     FeatureSet,
     Match,
     MarketDefinition,
@@ -24,6 +26,7 @@ from src.db.models import (
     Prediction,
     ResultObservation,
     SourceRecord,
+    SourceRegistryEntry,
     TrainingRun,
 )
 from src.db.repositories import MatchRepository, SourceRecordRepository
@@ -299,6 +302,11 @@ def _validate_complete_source_reference(
         source_record = session.get(SourceRecord, UUID(source_record_id))
         if source_record is None:
             raise ValueError(f"source_record_id {source_record_id} does not exist")
+        if mode is PredictionMode.STRICT_PRE_MATCH and AsOfSelectionService.is_synthetic_source_record(source_record):
+            raise ValueError(f"source_record_id {source_record_id} is synthetic and cannot support strict features")
+        capture_evidence = item.get("capture_evidence")
+        if capture_evidence is not None:
+            _validate_capture_evidence(session, source_record, capture_evidence)
         expected_available_at = item["_available_at"]
         actual_available_at, _, _ = AsOfSelectionService.source_record_availability(source_record)
         if actual_available_at != expected_available_at:
@@ -333,6 +341,35 @@ def _validate_complete_source_reference(
                 )
                 if stored_identity != item["snapshot_row_identity"]:
                     raise ValueError(f"source_record_id {source_record_id} row identity differs from feature evidence")
+
+        capture_metadata = [target_metadata, *prior_metadata]
+        verified_capture_references: set[tuple[str, str]] = set()
+        for metadata in capture_metadata:
+            fields = metadata.get("fields") if is_evidence_dict(metadata) else None
+            if not is_evidence_dict(fields):
+                continue
+            for field in fields.values():
+                evidence_rows = field.get("evidence") if is_evidence_dict(field) else None
+                if not is_evidence_list(evidence_rows):
+                    continue
+                for evidence in evidence_rows:
+                    capture_evidence = evidence.get("capture_evidence") if is_evidence_dict(evidence) else None
+                    source_record_id = evidence.get("source_record_id") if is_evidence_dict(evidence) else None
+                    if not is_evidence_dict(capture_evidence) or not isinstance(source_record_id, str):
+                        continue
+                    capture_id = capture_evidence.get("capture_id")
+                    if not isinstance(capture_id, str):
+                        raise ValueError("capture evidence requires capture_id")
+                    key = (source_record_id, capture_id)
+                    if key in verified_capture_references:
+                        continue
+                    source_record = session.get(SourceRecord, UUID(source_record_id))
+                    if source_record is None:
+                        raise ValueError(f"capture evidence source_record_id {source_record_id} does not exist")
+                    if mode is PredictionMode.STRICT_PRE_MATCH and AsOfSelectionService.is_synthetic_source_record(source_record):
+                        raise ValueError(f"source_record_id {source_record_id} is synthetic and cannot support strict features")
+                    _validate_capture_evidence(session, source_record, capture_evidence)
+                    verified_capture_references.add(key)
 
     for observation_id, item in finality_by_id.items():
         try:
@@ -381,6 +418,88 @@ def _validate_complete_source_reference(
     ).hexdigest()
     if snapshot_id != f"asof-selection-sha256:{computed_hash}":
         raise ValueError("source_data_reference selection hash does not match its evidence")
+
+
+def _validate_capture_evidence(
+    session: Session,
+    source_record: SourceRecord,
+    capture_evidence: object,
+) -> None:
+    if not is_evidence_dict(capture_evidence) or capture_evidence.get("schema_version") != "source-capture-evidence-v1":
+        raise ValueError("capture_evidence has an unsupported schema")
+    try:
+        capture_id = UUID(str(capture_evidence.get("capture_id")))
+    except (TypeError, ValueError):
+        raise ValueError("capture_evidence.capture_id must be a UUID") from None
+    capture = session.get(CaptureRun, capture_id)
+    if capture is None or capture.status != "succeeded":
+        raise ValueError("capture_evidence must reference a persisted successful capture")
+    source_id = str(source_record.source_record_id)
+    if source_id not in capture.source_record_ids:
+        raise ValueError("capture run does not reference the source record")
+    registration = session.get(SourceRegistryEntry, capture.source_key)
+    if registration is None:
+        raise ValueError("capture source registration is missing")
+
+    expected_fields = {
+        "capture_id": str(capture.capture_id),
+        "source_key": capture.source_key,
+        "manifest_sha256": capture.manifest_sha256,
+        "snapshot_sha256": capture.snapshot_sha256,
+        "manifest_path": str(Path(capture.manifest_path).resolve()) if capture.manifest_path else None,
+        "reliability_class": registration.reliability_class,
+        "provenance_class": registration.provenance_class,
+    }
+    mismatched_fields = [
+        key for key, value in expected_fields.items()
+        if capture_evidence.get(key) != value
+    ]
+    if mismatched_fields:
+        raise ValueError(
+            "capture_evidence does not match the persisted capture and registry: "
+            + ", ".join(mismatched_fields)
+        )
+    observed_at = _reference_timestamp(
+        capture_evidence.get("capture_observed_at"), "capture_evidence.capture_observed_at"
+    )
+    if observed_at != validate_timezone_aware_utc(capture.capture_observed_at, "capture_run.capture_observed_at"):
+        raise ValueError("capture_evidence.capture_observed_at differs from the persisted capture")
+    if not isinstance(capture_evidence.get("synthetic_test_fixture"), bool):
+        raise ValueError("capture_evidence.synthetic_test_fixture must be boolean")
+
+    reference = AsOfSelectionService._raw_reference(source_record)
+    if reference.get("capture_evidence") != dict(capture_evidence):
+        raise ValueError("capture_evidence differs from the immutable source record reference")
+    if not capture.manifest_path or not capture.manifest_sha256:
+        raise ValueError("persisted capture is missing its manifest identity")
+    manifest_path = Path(capture.manifest_path)
+    manifest_hash = capture.manifest_sha256
+    manifest_bytes = read_verified_bytes(manifest_path, manifest_hash)
+    sidecar_path = manifest_path.with_suffix(manifest_path.suffix + ".sha256")
+    if not sidecar_path.is_file() or sidecar_path.read_text(encoding="ascii").strip() != manifest_hash:
+        raise ValueError("capture manifest hash sidecar is missing or inconsistent")
+    manifest = json.loads(manifest_bytes)
+    if (
+        not is_evidence_dict(manifest)
+        or manifest.get("capture_id") != str(capture_id)
+        or manifest.get("source_key") != capture.source_key
+        or manifest.get("status") != "succeeded"
+        or manifest.get("manifest_version") != "source-capture-run-v1"
+        or manifest.get("snapshot_sha256") != capture.snapshot_sha256
+    ):
+        raise ValueError("capture manifest does not match the persisted capture run")
+    metadata = manifest.get("metadata") if is_evidence_dict(manifest.get("metadata")) else {}
+    expected_synthetic = bool(metadata.get("synthetic_test_fixture")) or any(
+        "synthetic" in value.casefold()
+        for value in (registration.reliability_class, registration.provenance_class)
+    )
+    if capture_evidence.get("synthetic_test_fixture") is not expected_synthetic:
+        raise ValueError("capture synthetic classification does not match its registry and manifest")
+    if not capture.snapshot_path or not capture.snapshot_sha256:
+        raise ValueError("persisted capture is missing its snapshot identity")
+    snapshot_bytes = read_verified_bytes(Path(capture.snapshot_path), capture.snapshot_sha256)
+    if not snapshot_bytes:
+        raise ValueError("captured source snapshot cannot be empty")
 
 
 def _validate_source_availability(

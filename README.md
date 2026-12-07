@@ -27,14 +27,29 @@ To capture OpenFootball response bytes and a separate manifest for each fetch:
 ```
 
 Snapshots are content-addressed; capture manifests retain each observation and
-the provider's commit timestamp separately. Captured CSV rows reference the
-specific manifest and its SHA-256, but those capture fields are not yet persisted
-to the database. This is a capture foundation, not
-validated strict-availability evidence: captured rows remain unknown to strict
-as-of selection. OpenFootball row positions are not stable provider match IDs.
-The commit timestamp is preserved as revision metadata, not treated as source
-availability; existing OpenFootball commit-time records are also ineligible in
-strict mode and remain available for retrospective research with unknown status.
+the provider's commit timestamp separately. The registered capture workflow
+persists the registry entry, capture run, source rows, and capture-manifest hash.
+For sources declaring `first_observed_at_capture`, it records the capture clock
+as the time this system first observed the exact bytes. This is an effective
+system-access bound for later predictions, not provider publication time.
+Sources without that capability remain unknown. OpenFootball row positions are
+not stable provider match IDs, and a Git commit timestamp is never treated as
+source availability. Legacy historical rows without verified availability
+remain ineligible for strict as-of selection and may only be used
+retrospectively.
+
+To capture and persist a registered source (requires `DATABASE_URL` or an
+explicit `--database-url`):
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.manage_sources --capture-root data\captures --database-url $env:DATABASE_URL --season 2026-27 --league premier-league capture openfootball.premier-league
+.\.venv\Scripts\python.exe -m scripts.manage_sources --capture-root data\captures --database-url $env:DATABASE_URL --league premier-league --fdco-file data\raw\football-data-co-uk\premier-league_2324.csv capture football-data.co.uk.local-files
+```
+
+The saved `CaptureRun` and `SourceRecord` references preserve the exact capture
+manifest and snapshot hashes. Successful persistence alone does not establish
+availability unless the registration explicitly declares the first-observed
+capture capability.
 
 1. Start the read-only API (PostgreSQL must be running and `.env` configured):
 

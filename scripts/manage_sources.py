@@ -25,7 +25,11 @@ def _adapter_for(source_key: str, args: argparse.Namespace):
     if source_key == "football-data.co.uk.local-files":
         if args.fdco_file is None:
             raise ValueError("FDCO capture requires --fdco-file")
-        return fdco_file_adapter(csv_path=args.fdco_file, league=args.league)
+        return fdco_file_adapter(
+            csv_path=args.fdco_file,
+            league=args.league,
+            venue_metadata_path=args.venue_metadata,
+        )
     raise ValueError(f"no adapter implementation for source {source_key!r}")
 
 

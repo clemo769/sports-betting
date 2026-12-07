@@ -71,6 +71,7 @@ class SelectedSourceRecord:
     source_snapshot_id: str | None
     source_snapshot_sha256: str | None
     revision_evidence: dict[str, Any]
+    capture_evidence: dict[str, Any] | None
 
 
 @dataclass(frozen=True)
@@ -191,6 +192,28 @@ class AsOfSelectionService:
             if record.source_record_id in source_by_id:
                 raise AsOfSelectionError(f"duplicate source_record_id {record.source_record_id} in selection input")
             source_by_id[record.source_record_id] = record
+            synthetic_evidence = self.is_synthetic_source_record(record)
+            if synthetic_evidence and mode is PredictionMode.STRICT_PRE_MATCH:
+                reason = "synthetic_source_evidence"
+                excluded_sources.append(AsOfExclusion(
+                    "source_record", record.source_record_id,
+                    match.match_id if match is not None else None, reason,
+                ))
+                source_decisions[record.source_record_id] = (False, "synthetic", reason, None)
+                issues.append(AsOfIssue(
+                    reason,
+                    "Synthetic/test-only evidence cannot be used for STRICT_PRE_MATCH features.",
+                    match.match_id if match is not None else None,
+                    source_record_id=record.source_record_id,
+                ))
+                continue
+            if synthetic_evidence:
+                issues.append(AsOfIssue(
+                    "retrospective_synthetic_evidence",
+                    "Selected test-only evidence in RETROSPECTIVE_RESEARCH; not strict eligible.",
+                    match.match_id if match is not None else None,
+                    source_record_id=record.source_record_id,
+                ))
             try:
                 reference = self._raw_reference(record)
                 revision_evidence_by_id[record.source_record_id] = read_source_revision_evidence(
@@ -750,6 +773,20 @@ class AsOfSelectionService:
         return {}
 
     @staticmethod
+    def is_synthetic_source_record(record: SourceRecord) -> bool:
+        """Detect explicit synthetic/test-only provenance without inferring from source name."""
+        reference = AsOfSelectionService._raw_reference(record)
+        capture = reference.get("capture_evidence")
+        if is_evidence_dict(capture) and capture.get("synthetic_test_fixture") is True:
+            return True
+        if reference.get("synthetic_test_fixture") is True:
+            return True
+        evidence = reference.get("source_row_evidence")
+        adapter = evidence.get("adapter_enrichment") if is_evidence_dict(evidence) else None
+        provenance = adapter.get("provenance") if is_evidence_dict(adapter) else None
+        return is_evidence_dict(provenance) and provenance.get("synthetic_test_fixture") is True
+
+    @staticmethod
     def source_record_availability(record: SourceRecord) -> tuple[datetime | None, str | None, str | None]:
         """Validate a source record's availability using the selection contract."""
         raw_reference = AsOfSelectionService._raw_reference(record)
@@ -967,6 +1004,7 @@ class AsOfSelectionService:
         revision_evidence: Any | None,
         revision_validation_error: str | None,
     ) -> SelectedSourceRecord:
+        reference = AsOfSelectionService._raw_reference(record)
         return SelectedSourceRecord(
             source_record_id=record.source_record_id,
             match_id=match_id,
@@ -1016,6 +1054,10 @@ class AsOfSelectionService:
                 ),
                 "validation_error": revision_validation_error,
             },
+            capture_evidence=(
+                dict(reference["capture_evidence"])
+                if is_evidence_dict(reference.get("capture_evidence")) else None
+            ),
         )
 
     @staticmethod

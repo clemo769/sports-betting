@@ -348,6 +348,7 @@ def source_record_metadata(record: SourceRecord, availability_status: str) -> tu
         "source_available_at": record.source_available_ts.isoformat() if record.source_available_ts else None,
         "availability_status": availability_status,
         "row_content_sha256": row.get("content_sha256"),
+        "capture_evidence": reference.get("capture_evidence"),
         "team_identity": {
             "home": home_identity,
             "away": away_identity,

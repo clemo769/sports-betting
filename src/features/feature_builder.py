@@ -354,6 +354,7 @@ def build_as_of_features(
                 "source_snapshot_id": source.source_snapshot_id,
                 "source_snapshot_sha256": source.source_snapshot_sha256,
                 "revision_evidence": source.revision_evidence,
+                "capture_evidence": source.capture_evidence,
             })
         selected_observation_ids = sorted(
             {

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
+from pathlib import Path
 from typing import Any, Mapping
 from uuid import UUID
 
@@ -11,6 +13,7 @@ from sqlalchemy.orm import Session
 from src.db.ingestion import persist_linked_records
 from src.db.models import CaptureRun, SourceRecord, SourceRegistryEntry
 from src.ingestion.source_registry import CaptureResult, SourceRegistration
+from src.models.artifact_storage import read_verified_bytes
 from src.source_evidence import persisted_snapshot_row_id
 
 
@@ -50,6 +53,26 @@ def persist_capture_run(
     manifest: Mapping[str, Any],
 ) -> CaptureRun:
     """Persist source rows and the exact capture result inside caller transaction."""
+    manifest_bytes = read_verified_bytes(result.manifest_path, result.manifest_sha256)
+    sidecar_path = result.manifest_path.with_suffix(result.manifest_path.suffix + ".sha256")
+    if not sidecar_path.is_file() or sidecar_path.read_text(encoding="ascii").strip() != result.manifest_sha256:
+        raise ValueError("capture manifest hash sidecar is missing or inconsistent")
+    verified_manifest = json.loads(manifest_bytes)
+    if not isinstance(verified_manifest, dict) or verified_manifest != dict(manifest):
+        raise ValueError("persisted capture manifest differs from its verified bytes")
+    if (
+        verified_manifest.get("capture_id") != result.capture_id
+        or verified_manifest.get("source_key") != registration.source_key
+        or verified_manifest.get("status") != result.status
+    ):
+        raise ValueError("persisted capture identity does not match its verified manifest")
+    if result.snapshot_sha256 is not None:
+        snapshot_path = verified_manifest.get("snapshot_path")
+        if not isinstance(snapshot_path, str) or not snapshot_path:
+            raise ValueError("captured snapshot path is missing from its manifest")
+        if manifest.get("snapshot_sha256") != result.snapshot_sha256:
+            raise ValueError("captured snapshot hash does not match its manifest")
+        read_verified_bytes(Path(snapshot_path), result.snapshot_sha256)
     persist_source_registration(session, registration)
     if result.status == "succeeded" and records:
         persist_linked_records(session, records, {})

@@ -11,11 +11,14 @@
 - [x] Add versioned qualification/abstention decisions and default `both` output. Missing predictions are recorded as unavailable rather than unqualified.
 - [x] Add market settlement, evaluation aggregation, and append-only promotion decision evidence around existing DB services. Explicit observation settlement and read-only latest-revision evaluation CLIs added; promotion persistence remains a service API.
 - [x] Add usable CLI/API service entry points for source capture, upcoming predictions, settlement, and evaluation without moving domain logic into routes.
-- [ ] Implement and execute isolated end-to-end workflows A-D; synthetic evidence must remain tagged and rejected by production eligibility.
-- [ ] Run PostgreSQL integration tests only after verifying `TEST_DATABASE_URL` resolves to `sports_predictions_test`; never use `DATABASE_URL` for tests.
-- [x] Run full regression and diagnostics: `.venv\\Scripts\\python.exe -m pytest -q --basetemp=.pytest_tmp\\lifecycle-full-final2` -> 428 passed, 0 failed, 0 skipped; 1,210 NumPy deprecation warnings.
+- [x] Workflow A: capture -> manifest/hash verification -> registry/source persistence -> cross-source linking -> strict as-of features -> FeatureSet persistence/retrieval. `test_workflow_a_capture_link_strict_asof_and_feature_persistence` uses explicit controlled test feeds; unknown, post-cutoff and synthetic evidence are excluded, and no external-provider provenance is claimed.
+- [ ] Workflows B-D: strict model registration/promotion, upcoming seven-market prediction, and prediction-to-final-evaluation still lack complete connected PostgreSQL runs.
+- [x] PostgreSQL integration tests used only `TEST_DATABASE_URL`, verified `sports_predictions_test` and migration head `0010_prediction_lifecycle` before writes; final row counts were zero after cleanup. Never use `DATABASE_URL` for tests.
+- [x] Run full regression and diagnostics: `.venv\\Scripts\\python.exe -m pytest -q --basetemp=.pytest_tmp\\workflow-a-full-suite` -> 429 passed, 0 failed; 1,210 NumPy/joblib deprecation warnings.
 
 Existing worktree changes are not to be discarded. Historical source availability
-remains unproven; synthetic test evidence must not enter production workflows. Do not
-write to production or development databases. Any schema additions require explicit
-Alembic revisions and isolated test-database validation only.
+remains unproven for historical source archives; system first-observed capture time
+supports later prospective cutoffs but does not establish provider publication.
+Synthetic evidence is explicitly marked and rejected in strict as-of selection. Do
+not write to production or development databases. Any schema additions require
+explicit Alembic revisions and isolated test-database validation only.

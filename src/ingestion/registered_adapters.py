@@ -13,6 +13,7 @@ from src.ingestion.fixture_producer import produce_fixture_records
 from src.ingestion.openfootball_capture import verify_openfootball_capture
 from src.ingestion.source_registry import CaptureArtifact
 from src.source_evidence import persisted_snapshot_row_id
+from src.temporal import load_venue_metadata
 
 
 def openfootball_adapter(
@@ -21,10 +22,12 @@ def openfootball_adapter(
     """Return an adapter that captures the pinned source file and parses rows."""
     def capture() -> CaptureArtifact:
         provider_capture_root = Path(capture_root) / "provider-openfootball"
+        venue_metadata = load_venue_metadata(venue_metadata_path) if venue_metadata_path else None
         output_path = fetch_matches(
             season,
             league,
             provider_capture_root / "processed",
+            venue_metadata=venue_metadata,
             capture_dir=provider_capture_root,
         )
         frame = pd.read_csv(output_path)
@@ -77,13 +80,20 @@ def openfootball_adapter(
     return capture
 
 
-def fdco_file_adapter(*, csv_path: Path, league: str = "premier-league"):
+def fdco_file_adapter(
+    *, csv_path: Path, league: str = "premier-league", venue_metadata_path: Path | None = None
+):
     """Return an adapter over one explicit immutable local FDCO source file."""
     source_path = Path(csv_path)
+    venue_metadata = load_venue_metadata(venue_metadata_path) if venue_metadata_path else None
 
     def capture() -> CaptureArtifact:
         content = source_path.read_bytes()
-        records = tuple(produce_fixture_records(source_path, league=league))
+        records = tuple(produce_fixture_records(
+            source_path,
+            league=league,
+            venue_metadata=venue_metadata,
+        ))
         source_ids = tuple(_source_record_id(record) for record in records)
         return CaptureArtifact(
             content=content,
