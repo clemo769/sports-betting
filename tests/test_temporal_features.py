@@ -15,6 +15,7 @@ from src.models.training_configuration import (
 )
 from src.models import train_baseline
 from src.models.train_baseline import prepare_training_data
+from src.market_identity import MarketDefinition
 
 
 def matches():
@@ -124,11 +125,21 @@ def test_model_registration_uses_explicit_schema_metadata_and_transaction(monkey
         "persist_model_evaluation",
         lambda session, **kwargs: captured.update(evaluation=kwargs),
     )
+    monkeypatch.setattr(
+        train_baseline,
+        "persist_market_definition",
+        lambda session, definition: captured.update(market_definition=definition),
+    )
     features_path = tmp_path / "features.parquet"
     labels_path = tmp_path / "labels.csv"
     artifact_path = tmp_path / "model.json"
     artifact_path.write_bytes(b"registered-model")
     model_id, training_run_id = uuid4(), uuid4()
+    market_definition = MarketDefinition(
+        sport_code="football",
+        market_code="OVER_UNDER_GOALS",
+        variant_parameters={"line": 2.5, "period": "FULL_TIME"},
+    )
     training_data_reference = {
         "training_contract_version": "asof-training-v1",
         "dataset_uri": "local://models/datasets/" + "a" * 64 + ".parquet",
@@ -136,7 +147,12 @@ def test_model_registration_uses_explicit_schema_metadata_and_transaction(monkey
         "example_count": 12,
         "prediction_mode": "STRICT_PRE_MATCH",
         "label_market": "O/U_2.5",
+        "market_key": "market_1_ou_25",
+        "class_order": ["under", "over"],
         "feature_versions": ["features-v1"],
+        "sport_code": market_definition.sport_code,
+        "market_identity_sha256": market_definition.identity_sha256,
+        "market_definition": market_definition.canonical_identity(),
     }
     training_configuration = TrainingConfiguration(
         configuration_version=TRAINING_CONFIGURATION_VERSION,
@@ -145,7 +161,12 @@ def test_model_registration_uses_explicit_schema_metadata_and_transaction(monkey
         hyperparameters={"seed": 21},
         random_seed=21,
         feature_names=("home_elo", "away_elo", "home_form_last3", "away_form_last3"),
-        target_definition={"market": "O/U_2.5", "rule": "total_goals > 2"},
+        target_definition={
+            "market": "market_1_ou_25",
+            "label_market": "O/U_2.5",
+            "class_order": ["under", "over"],
+            "market_identity_sha256": market_definition.identity_sha256,
+        },
         preprocessing={"missing_values": "replace with zero"},
         split_policy={"method": "chronological"},
         dataset_reference={
@@ -155,6 +176,7 @@ def test_model_registration_uses_explicit_schema_metadata_and_transaction(monkey
         feature_contracts={
             "feature_versions": ["features-v1"],
             "schema_versions": ["schema-v1"],
+            "market_identity_sha256": market_definition.identity_sha256,
         },
         code_revision={"git_commit": "abc123"},
         runtime_versions={"python": "3.13"},
@@ -177,6 +199,7 @@ def test_model_registration_uses_explicit_schema_metadata_and_transaction(monkey
         "evaluation_data_reference": {
             "dataset_sha256": "b" * 64,
             "training_dataset_sha256": "a" * 64,
+            "market_identity_sha256": market_definition.identity_sha256,
         },
         "evaluation_period_start": datetime(2026, 1, 1, tzinfo=timezone.utc),
         "evaluation_period_end": datetime(2026, 2, 1, tzinfo=timezone.utc),
@@ -201,7 +224,7 @@ def test_model_registration_uses_explicit_schema_metadata_and_transaction(monkey
 
     model_values = {
         key: value for key, value in captured.items()
-        if key not in {"training_run", "evaluation"}
+        if key not in {"training_run", "evaluation", "market_definition"}
     }
     assert model_values == {
         "session": "session",
@@ -216,9 +239,27 @@ def test_model_registration_uses_explicit_schema_metadata_and_transaction(monkey
         "feature_schema_version": "schema-v1",
         "configuration_reference": configuration_reference,
         "evaluation_status": "unevaluated",
+        "market_identity_sha256": market_definition.identity_sha256,
     }
+    assert captured["market_definition"] == market_definition
     assert captured["training_run"]["training_run_id"] == training_run_id
+    assert captured["training_run"]["market_identity_sha256"] == market_definition.identity_sha256
+    assert captured["evaluation"]["market_identity_sha256"] == market_definition.identity_sha256
     assert captured["evaluation"]["evaluation_status"] == "passed"
+    with pytest.raises(ValueError, match="market identity does not match"):
+        train_baseline.register_model_version(
+            "postgresql://test",
+            model_id=model_id,
+            model_version="v1.2.0",
+            feature_version="features-v1",
+            training_run_id=training_run_id,
+            training_data_reference={**training_data_reference, "market_identity_sha256": "c" * 64},
+            artifact_path=artifact_path,
+            artifact_content_hash=sha256_file(artifact_path),
+            feature_schema_version="schema-v1",
+            configuration_reference=configuration_reference,
+            evaluation_record=evaluation_record,
+        )
     with pytest.raises(ValueError, match="training configuration hash does not match"):
         train_baseline.register_model_version(
             "postgresql://test",

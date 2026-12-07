@@ -46,6 +46,12 @@ _KNOWN_MARKET_PARAMETERS = {
     "BOTH_TEAMS_TO_SCORE": frozenset({"period"}),
     "OVER_UNDER_CORNERS": frozenset({"line", "period"}),
     "OVER_UNDER_CARDS": frozenset({"line", "period"}),
+    "ASIAN_HANDICAP": frozenset({"line", "period"}),
+    # Phase 5 market definitions from MARKET_RESEARCH_DATASETS.md
+    "OVER_UNDER_GOALS_FULL_TIME_2_5": frozenset({"line", "period"}),
+    "MATCH_RESULT_FULL_TIME": frozenset({"period"}),
+    "OVER_UNDER_GOALS_HALF_TIME_1_5": frozenset({"line", "period"}),
+    "ASIAN_HANDICAP_FULL_TIME": frozenset({"line", "period"}),
 }
 
 
@@ -201,9 +207,12 @@ def _validate_known_market_parameters(market_code: str, parameters: Mapping[str,
     if "line" in required_keys:
         line = parameters["line"]
         if isinstance(line, bool) or not isinstance(line, (int, float, Decimal)):
-            raise MarketIdentityError("line must be a positive finite number")
-        if Decimal(_canonical_decimal(line)) <= 0:
-            raise MarketIdentityError("line must be greater than zero")
+            raise MarketIdentityError("line must be a finite number")
+        # Allow zero and negative lines for Asian Handicap markets
+        is_ah_market = market_code == "ASIAN_HANDICAP" or market_code.startswith("ASIAN_HANDICAP_")
+        if not is_ah_market:
+            if Decimal(_canonical_decimal(line)) <= 0:
+                raise MarketIdentityError("line must be greater than zero")
 
 
 @dataclass(frozen=True, init=False)
@@ -285,3 +294,109 @@ class MarketDefinition:
     @property
     def identity_sha256(self) -> str:
         return hashlib.sha256(self.canonical_json.encode("utf-8")).hexdigest()
+
+
+# Phase 5 market identities are v2 because canonical MATCH rows use
+# sport_code="football". The earlier v1 market registry used "soccer", which
+# cannot join to verified football fixtures and is retained only for an
+# explicit legacy compatibility mapping below.
+SOCCER = "football"
+PHASE_5_IDENTITY_VERSION = "v2"
+
+
+def _phase_market(market_code: str, variant_parameters: Mapping[str, Any]) -> MarketDefinition:
+    return MarketDefinition(
+        sport_code=SOCCER,
+        market_code=market_code,
+        identity_spec_version=PHASE_5_IDENTITY_VERSION,
+        variant_parameters=variant_parameters,
+    )
+
+
+OVER_UNDER_GOALS_FULL_TIME_2_5 = _phase_market(
+    "OVER_UNDER_GOALS_FULL_TIME_2_5", {"line": 2.5, "period": "FULL_TIME"}
+)
+MATCH_RESULT_FULL_TIME = _phase_market("MATCH_RESULT_FULL_TIME", {"period": "FULL_TIME"})
+BOTH_TEAMS_TO_SCORE = _phase_market("BOTH_TEAMS_TO_SCORE", {"period": "FULL_TIME"})
+OVER_UNDER_GOALS_HALF_TIME_1_5 = _phase_market(
+    "OVER_UNDER_GOALS_HALF_TIME_1_5", {"line": 1.5, "period": "HALF_TIME"}
+)
+
+ASIAN_HANDICAP_FULL_TIME_LINES = {
+    line: _phase_market("ASIAN_HANDICAP_FULL_TIME", {"line": line, "period": "FULL_TIME"})
+    for line in (0.0, -0.5, 0.5, -1.0, 1.0, -1.5, 1.5)
+}
+ASIAN_HANDICAP_FULL_TIME_EXPLORATORY_LINES = {
+    line: _phase_market("ASIAN_HANDICAP_FULL_TIME", {"line": line, "period": "FULL_TIME"})
+    for line in (2.0, -2.0)
+}
+
+PHASE_5_MARKETS = {
+    "market_1_ou_25": OVER_UNDER_GOALS_FULL_TIME_2_5,
+    "market_2_1x2": MATCH_RESULT_FULL_TIME,
+    "market_3_btts": BOTH_TEAMS_TO_SCORE,
+    "market_4_corners_ou_85": _phase_market("OVER_UNDER_CORNERS", {"line": 8.5, "period": "FULL_TIME"}),
+    "market_5_corners_ou_95": _phase_market("OVER_UNDER_CORNERS", {"line": 9.5, "period": "FULL_TIME"}),
+    "market_6_cards_unweighted_ou_35": _phase_market("OVER_UNDER_CARDS_UNWEIGHTED", {"line": 3.5, "period": "FULL_TIME"}),
+    "market_7_cards_weighted_ou_35": _phase_market("OVER_UNDER_CARDS_WEIGHTED", {"line": 3.5, "period": "FULL_TIME", "weighting": "yellow:1,red:2"}),
+}
+
+PHASE_5_EXPLORATORY_MARKETS: dict[str, MarketDefinition | dict[float, MarketDefinition]] = {
+    "market_4_ht_ou_15": OVER_UNDER_GOALS_HALF_TIME_1_5,
+    "market_5_ah": {**ASIAN_HANDICAP_FULL_TIME_LINES, **ASIAN_HANDICAP_FULL_TIME_EXPLORATORY_LINES},
+}
+
+_EXPLORATORY_MARKET_ALIASES = {
+    "market_6_ht_ou_15": "market_4_ht_ou_15",
+    "market_7_ah": "market_5_ah",
+}
+
+
+def _phase5_definitions() -> list[MarketDefinition]:
+    definitions = list(PHASE_5_MARKETS.values())
+    definitions.append(OVER_UNDER_GOALS_HALF_TIME_1_5)
+    definitions.extend(PHASE_5_EXPLORATORY_MARKETS["market_5_ah"].values())
+    return definitions
+
+
+LEGACY_PHASE_5_IDENTITY_ALIASES = {
+    MarketDefinition(
+        sport_code="soccer",
+        market_code=definition.market_code,
+        identity_spec_version="v1",
+        variant_parameters=definition.variant_parameters,
+    ).identity_sha256: definition
+    for definition in _phase5_definitions()
+}
+
+
+def resolve_legacy_phase5_market_identity(identity: Mapping[str, Any]) -> MarketDefinition:
+    """Explicitly map a known v1 soccer identity; never apply this implicitly."""
+    legacy = MarketDefinition.from_canonical_identity(identity)
+    current = LEGACY_PHASE_5_IDENTITY_ALIASES.get(legacy.identity_sha256)
+    if current is None:
+        raise MarketIdentityError("market identity is not a recognized legacy Phase-5 identity")
+    return current
+
+
+def get_market_definition(market_key: str, line: object = None) -> MarketDefinition:
+    """Resolve a required or exploratory dataset key and, for handicap, its line."""
+    market_key = _EXPLORATORY_MARKET_ALIASES.get(market_key, market_key)
+    if market_key in PHASE_5_MARKETS:
+        market = PHASE_5_MARKETS[market_key]
+    elif market_key in PHASE_5_EXPLORATORY_MARKETS:
+        market = PHASE_5_EXPLORATORY_MARKETS[market_key]
+    else:
+        raise MarketIdentityError(f"Unknown Phase 5 market key: {market_key}")
+    if isinstance(market, dict):
+        if line is None:
+            raise MarketIdentityError(f"Market {market_key} requires a line parameter")
+        if isinstance(line, bool) or not isinstance(line, (int, float, Decimal)):
+            raise MarketIdentityError(f"Line for {market_key} must be a number")
+        line_key = float(line)
+        if line_key not in market:
+            raise MarketIdentityError(f"Line {line_key} not available for {market_key}")
+        return market[line_key]
+    if line is not None:
+        raise MarketIdentityError(f"Market {market_key} does not accept a line parameter")
+    return market

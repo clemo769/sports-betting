@@ -320,6 +320,8 @@ def test_strict_model_registration_verifies_dataset_artifact_and_configuration(m
         "example_count": 12,
         "prediction_mode": "STRICT_PRE_MATCH",
         "label_market": "O/U_2.5",
+        "market_key": "market_1_ou_25",
+        "class_order": ["under", "over"],
         "sport_code": MARKET_DEFINITION.sport_code,
         "market_identity_sha256": MARKET_DEFINITION.identity_sha256,
         "feature_versions": feature_versions,
@@ -334,7 +336,11 @@ def test_strict_model_registration_verifies_dataset_artifact_and_configuration(m
         hyperparameters={"seed": 13},
         random_seed=13,
         feature_names=("home_elo", "away_elo", "home_form_last3", "away_form_last3"),
-        target_definition={"market": "O/U_2.5", "rule": "total_goals > 2"},
+        target_definition={
+            "market": "market_1_ou_25",
+            "label_market": "O/U_2.5",
+            "class_order": ["under", "over"],
+        },
         preprocessing={"missing_values": "replace with zero"},
         split_policy={"method": "chronological"},
         dataset_reference={

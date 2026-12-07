@@ -1,0 +1,139 @@
+{
+  "benchmark_version": "market-benchmark-v2",
+  "class_labels": {
+    "0": "Home",
+    "1": "Draw",
+    "2": "Away"
+  },
+  "dataset_sha256": "8f823b607a0d8e96a8bddfe769b49fe3843e079c4cfd68d4320786f69b523142",
+  "feature_names": [
+    "home_goals_for_avg_3",
+    "home_goals_against_avg_3",
+    "home_goal_diff_avg_3",
+    "home_home_goals_for_avg_3",
+    "home_home_goals_against_avg_3",
+    "home_away_goals_for_avg_3",
+    "home_away_goals_against_avg_3",
+    "home_goals_for_avg_5",
+    "home_goals_against_avg_5",
+    "home_goal_diff_avg_5",
+    "home_home_goals_for_avg_5",
+    "home_home_goals_against_avg_5",
+    "home_away_goals_for_avg_5",
+    "home_away_goals_against_avg_5",
+    "home_goals_for_avg_10",
+    "home_goals_against_avg_10",
+    "home_goal_diff_avg_10",
+    "home_home_goals_for_avg_10",
+    "home_home_goals_against_avg_10",
+    "home_away_goals_for_avg_10",
+    "home_away_goals_against_avg_10",
+    "away_goals_for_avg_3",
+    "away_goals_against_avg_3",
+    "away_goal_diff_avg_3",
+    "away_home_goals_for_avg_3",
+    "away_home_goals_against_avg_3",
+    "away_away_goals_for_avg_3",
+    "away_away_goals_against_avg_3",
+    "away_goals_for_avg_5",
+    "away_goals_against_avg_5",
+    "away_goal_diff_avg_5",
+    "away_home_goals_for_avg_5",
+    "away_home_goals_against_avg_5",
+    "away_away_goals_for_avg_5",
+    "away_away_goals_against_avg_5",
+    "away_goals_for_avg_10",
+    "away_goals_against_avg_10",
+    "away_goal_diff_avg_10",
+    "away_home_goals_for_avg_10",
+    "away_home_goals_against_avg_10",
+    "away_away_goals_for_avg_10",
+    "away_away_goals_against_avg_10",
+    "home_days_since_last_match",
+    "home_matches_last_7_days",
+    "home_matches_last_14_days",
+    "home_matches_last_21_days",
+    "away_days_since_last_match",
+    "away_matches_last_7_days",
+    "away_matches_last_14_days",
+    "away_matches_last_21_days"
+  ],
+  "feature_names_sha256": "2feaafc18eb2ba31778b6fb663b65aa8210b24e8a1f8461401f802709827b55e",
+  "feature_set_version": "retrospective-fdco-features-v2",
+  "hyperparameters": {
+    "C": 1.0,
+    "class_weight": null,
+    "max_iter": 3000,
+    "solver": "lbfgs"
+  },
+  "market_identity": {
+    "identity_spec_version": "v1",
+    "market_code": "MATCH_RESULT_FULL_TIME",
+    "sport_code": "soccer",
+    "variant_parameters": [
+      "object",
+      [
+        [
+          "period",
+          [
+            "string",
+            "FULL_TIME"
+          ]
+        ]
+      ]
+    ]
+  },
+  "market_key": "market_2_1x2",
+  "model": "logistic_regression",
+  "model_variant": "fdco_goals_rest",
+  "prediction_mode": "RETROSPECTIVE_RESEARCH",
+  "random_seed": 42,
+  "runtime_versions": {
+    "joblib": "1.5.3",
+    "numpy": "2.5.2",
+    "pandas": "3.0.5",
+    "pyarrow": "25.0.1",
+    "python": "3.14.2",
+    "scikit-learn": "1.9.0"
+  },
+  "split_policy": {
+    "final_fit_splits": [
+      "train"
+    ],
+    "method": "saved chronological event-group splits",
+    "split_metadata": {
+      "test": {
+        "event_groups": 70,
+        "first_event_time": "2024-03-03T15:30:00+00:00",
+        "last_event_time": "2024-05-19T16:00:00+00:00",
+        "observations": 114,
+        "sample_indices_sha256": "b6d169ce386903ccaf9048e93cddf568b177e577103ffad97a8d583882a156ed"
+      },
+      "train": {
+        "event_groups": 324,
+        "first_event_time": "2022-08-05T20:00:00+00:00",
+        "last_event_time": "2023-12-16T15:00:00+00:00",
+        "observations": 543,
+        "sample_indices_sha256": "3a8732da1e219a6fde663bd699240c3846460c6b484c91c59836e614b3b334bf"
+      },
+      "val": {
+        "event_groups": 69,
+        "first_event_time": "2023-12-16T17:30:00+00:00",
+        "last_event_time": "2024-03-03T13:00:00+00:00",
+        "observations": 102,
+        "sample_indices_sha256": "bdf41bcc4b52e2d7a697b91e8f1ad7fd431b571bd2509b3996abbb70c9c206d0"
+      }
+    },
+    "test_used_for": "final evaluation only"
+  },
+  "splits_sha256": "1764e4b67013f607a4c21ce8e64ec326b299e006bd34ef580b6c4559d5cac301",
+  "target_column": "label_1x2",
+  "target_definition": {
+    "classes": {
+      "0": "home",
+      "1": "draw",
+      "2": "away"
+    }
+  },
+  "training_timestamp": "2026-12-07T09:37:50.126982+00:00"
+}

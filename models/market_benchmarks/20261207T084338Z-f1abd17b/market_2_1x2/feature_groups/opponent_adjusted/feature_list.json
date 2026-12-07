@@ -1,0 +1,22 @@
+{
+  "feature_names": [
+    "home_opp_adj_goals_for_3",
+    "home_opp_adj_goals_for_5",
+    "home_opp_adj_goals_for_10",
+    "home_opp_adj_goals_against_3",
+    "home_opp_adj_goals_against_5",
+    "home_opp_adj_goals_against_10",
+    "home_opp_adj_goal_diff_3",
+    "home_opp_adj_goal_diff_5",
+    "home_opp_adj_goal_diff_10",
+    "away_opp_adj_goals_for_3",
+    "away_opp_adj_goals_for_5",
+    "away_opp_adj_goals_for_10",
+    "away_opp_adj_goals_against_3",
+    "away_opp_adj_goals_against_5",
+    "away_opp_adj_goals_against_10",
+    "away_opp_adj_goal_diff_3",
+    "away_opp_adj_goal_diff_5",
+    "away_opp_adj_goal_diff_10"
+  ]
+}

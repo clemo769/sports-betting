@@ -1,0 +1,269 @@
+{
+  "feature_count": 4,
+  "final_test": {
+    "accuracy": 0.4824561403508772,
+    "brier_score": 0.25681862274639444,
+    "calibration": {
+      "bins": [
+        {
+          "count": 1,
+          "lower": 0.2,
+          "mean_predicted_probability": 0.25008336144095084,
+          "observed_rate": 1.0,
+          "upper": 0.30000000000000004
+        },
+        {
+          "count": 6,
+          "lower": 0.30000000000000004,
+          "mean_predicted_probability": 0.38728261160264416,
+          "observed_rate": 0.6666666666666666,
+          "upper": 0.4
+        },
+        {
+          "count": 34,
+          "lower": 0.4,
+          "mean_predicted_probability": 0.4562484163854225,
+          "observed_rate": 0.7058823529411765,
+          "upper": 0.5
+        },
+        {
+          "count": 38,
+          "lower": 0.5,
+          "mean_predicted_probability": 0.5604064024781138,
+          "observed_rate": 0.5263157894736842,
+          "upper": 0.6000000000000001
+        },
+        {
+          "count": 21,
+          "lower": 0.6000000000000001,
+          "mean_predicted_probability": 0.6383894515950127,
+          "observed_rate": 0.6190476190476191,
+          "upper": 0.7000000000000001
+        },
+        {
+          "count": 12,
+          "lower": 0.7000000000000001,
+          "mean_predicted_probability": 0.7322955372810137,
+          "observed_rate": 0.75,
+          "upper": 0.8
+        },
+        {
+          "count": 2,
+          "lower": 0.8,
+          "mean_predicted_probability": 0.8168835561350467,
+          "observed_rate": 0.5,
+          "upper": 0.9
+        }
+      ],
+      "expected_calibration_error": 0.11808436188070473
+    },
+    "class_distribution": {
+      "0": {
+        "count": 42,
+        "rate": 0.3684210526315789
+      },
+      "1": {
+        "count": 72,
+        "rate": 0.631578947368421
+      }
+    },
+    "confusion_matrix": [
+      [
+        12,
+        30
+      ],
+      [
+        29,
+        43
+      ]
+    ],
+    "f1": 0.593103448275862,
+    "log_loss": 0.7079635597440431,
+    "precision": 0.589041095890411,
+    "predicted_class_distribution": {
+      "0": {
+        "count": 41,
+        "rate": 0.35964912280701755
+      },
+      "1": {
+        "count": 73,
+        "rate": 0.6403508771929824
+      }
+    },
+    "recall": 0.5972222222222222,
+    "roc_auc": 0.46164021164021174
+  },
+  "group": "legacy_elo_form",
+  "training": {
+    "accuracy": 0.56353591160221,
+    "brier_score": 0.24396160438248277,
+    "calibration": {
+      "bins": [
+        {
+          "count": 1,
+          "lower": 0.2,
+          "mean_predicted_probability": 0.28430069049477114,
+          "observed_rate": 1.0,
+          "upper": 0.30000000000000004
+        },
+        {
+          "count": 4,
+          "lower": 0.30000000000000004,
+          "mean_predicted_probability": 0.3925799534037165,
+          "observed_rate": 0.0,
+          "upper": 0.4
+        },
+        {
+          "count": 33,
+          "lower": 0.4,
+          "mean_predicted_probability": 0.44615162672271647,
+          "observed_rate": 0.48484848484848486,
+          "upper": 0.5
+        },
+        {
+          "count": 454,
+          "lower": 0.5,
+          "mean_predicted_probability": 0.5527747033003796,
+          "observed_rate": 0.5484581497797357,
+          "upper": 0.6000000000000001
+        },
+        {
+          "count": 35,
+          "lower": 0.6000000000000001,
+          "mean_predicted_probability": 0.6509530591775838,
+          "observed_rate": 0.7142857142857143,
+          "upper": 0.7000000000000001
+        },
+        {
+          "count": 16,
+          "lower": 0.7000000000000001,
+          "mean_predicted_probability": 0.7301029771259521,
+          "observed_rate": 0.6875,
+          "upper": 0.8
+        }
+      ],
+      "expected_calibration_error": 0.015508326523835294
+    },
+    "class_distribution": {
+      "0": {
+        "count": 241,
+        "rate": 0.4438305709023941
+      },
+      "1": {
+        "count": 302,
+        "rate": 0.5561694290976059
+      }
+    },
+    "confusion_matrix": [
+      [
+        21,
+        220
+      ],
+      [
+        17,
+        285
+      ]
+    ],
+    "f1": 0.7063197026022305,
+    "log_loss": 0.6810273960699461,
+    "precision": 0.5643564356435643,
+    "predicted_class_distribution": {
+      "0": {
+        "count": 38,
+        "rate": 0.06998158379373849
+      },
+      "1": {
+        "count": 505,
+        "rate": 0.9300184162062615
+      }
+    },
+    "recall": 0.9437086092715232,
+    "roc_auc": 0.5492635541754829
+  },
+  "validation": {
+    "accuracy": 0.5,
+    "brier_score": 0.24173964896689576,
+    "calibration": {
+      "bins": [
+        {
+          "count": 2,
+          "lower": 0.30000000000000004,
+          "mean_predicted_probability": 0.351657459283467,
+          "observed_rate": 1.0,
+          "upper": 0.4
+        },
+        {
+          "count": 25,
+          "lower": 0.4,
+          "mean_predicted_probability": 0.46434169438782563,
+          "observed_rate": 0.72,
+          "upper": 0.5
+        },
+        {
+          "count": 44,
+          "lower": 0.5,
+          "mean_predicted_probability": 0.549596846121121,
+          "observed_rate": 0.4772727272727273,
+          "upper": 0.6000000000000001
+        },
+        {
+          "count": 18,
+          "lower": 0.6000000000000001,
+          "mean_predicted_probability": 0.6387326889179045,
+          "observed_rate": 0.6111111111111112,
+          "upper": 0.7000000000000001
+        },
+        {
+          "count": 12,
+          "lower": 0.7000000000000001,
+          "mean_predicted_probability": 0.7342017991055617,
+          "observed_rate": 0.9166666666666666,
+          "upper": 0.8
+        },
+        {
+          "count": 1,
+          "lower": 0.8,
+          "mean_predicted_probability": 0.810183067629467,
+          "observed_rate": 1.0,
+          "upper": 0.9
+        }
+      ],
+      "expected_calibration_error": 0.1347743891636551
+    },
+    "class_distribution": {
+      "0": {
+        "count": 38,
+        "rate": 0.37254901960784315
+      },
+      "1": {
+        "count": 64,
+        "rate": 0.6274509803921569
+      }
+    },
+    "confusion_matrix": [
+      [
+        7,
+        31
+      ],
+      [
+        20,
+        44
+      ]
+    ],
+    "f1": 0.6330935251798561,
+    "log_loss": 0.6747222814895404,
+    "precision": 0.5866666666666667,
+    "predicted_class_distribution": {
+      "0": {
+        "count": 27,
+        "rate": 0.2647058823529412
+      },
+      "1": {
+        "count": 75,
+        "rate": 0.7352941176470589
+      }
+    },
+    "recall": 0.6875,
+    "roc_auc": 0.5213815789473685
+  }
+}

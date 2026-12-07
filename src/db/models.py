@@ -42,14 +42,9 @@ class Match(Base):
             "actual_start_at IS NULL OR completed_at IS NULL OR actual_start_at <= completed_at",
             name="ck_match_actual_start_before_completion",
         ),
-        CheckConstraint(
-            "status IN ('scheduled', 'completed', 'cancelled')",
-            name="ck_match_status",
-        ),
+        CheckConstraint("status IN ('scheduled', 'completed', 'cancelled')", name="ck_match_status"),
         CheckConstraint("updated_at >= created_at", name="ck_match_updated_after_created"),
-        Index(
-            "ix_match_competition_event_time", "sport", "league", "season", "event_time"
-        ),
+        Index("ix_match_competition_event_time", "sport", "league", "season", "event_time"),
         Index("ix_match_event_time", "event_time"),
         Index("ix_match_status_event_time", "status", "event_time"),
     )
@@ -64,81 +59,48 @@ class Match(Base):
     actual_start_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(Text, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP")
-    )
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP")
-    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP"))
 
     source_records: Mapped[list["SourceRecord"]] = relationship(back_populates="match")
     feature_sets: Mapped[list["FeatureSet"]] = relationship(back_populates="match")
-    predictions: Mapped[list["Prediction"]] = relationship(
-        back_populates="match", foreign_keys="Prediction.match_id"
-    )
+    predictions: Mapped[list["Prediction"]] = relationship(back_populates="match", foreign_keys="Prediction.match_id")
     result_observations: Mapped[list["ResultObservation"]] = relationship(back_populates="match")
 
 
 class SourceRecord(Base):
     __tablename__ = "source_record"
     __table_args__ = (
-        UniqueConstraint(
-            "source", "source_id", "source_revision", name="uq_source_record_identity_revision"
-        ),
+        UniqueConstraint("source", "source_id", "source_revision", name="uq_source_record_identity_revision"),
         UniqueConstraint("source_record_id", "match_id", name="uq_source_record_id_match"),
         CheckConstraint("btrim(source) <> ''", name="ck_source_record_source_nonempty"),
         CheckConstraint("btrim(source_id) <> ''", name="ck_source_record_source_id_nonempty"),
         CheckConstraint("source_revision >= 1", name="ck_source_record_revision_positive"),
-        CheckConstraint(
-            "source_available_ts IS NULL OR source_available_ts <= ingest_ts",
-            name="ck_source_record_available_before_ingest",
-        ),
-        CheckConstraint(
-            "first_observed_at IS NULL OR first_observed_at <= ingest_ts",
-            name="ck_source_record_first_observed_before_ingest",
-        ),
+        CheckConstraint("source_available_ts IS NULL OR source_available_ts <= ingest_ts", name="ck_source_record_available_before_ingest"),
+        CheckConstraint("first_observed_at IS NULL OR first_observed_at <= ingest_ts", name="ck_source_record_first_observed_before_ingest"),
         CheckConstraint(
             "availability_basis IS NULL OR "
             f"availability_basis IN ({_AVAILABILITY_BASIS_SQL_VALUES})",
             name="ck_source_record_availability_basis",
         ),
-        CheckConstraint(
-            "availability_basis IS DISTINCT FROM 'provider_publication' "
-            "OR source_available_ts IS NULL",
-            name="ck_source_record_publication_not_accessibility",
-        ),
+        CheckConstraint("availability_basis IS DISTINCT FROM 'provider_publication' OR source_available_ts IS NULL", name="ck_source_record_publication_not_accessibility"),
         CheckConstraint(
             "availability_basis IS DISTINCT FROM 'first_observed' OR "
-            "(first_observed_at IS NOT NULL AND source_available_ts IS NOT NULL "
-            "AND first_observed_at = source_available_ts)",
+            "(first_observed_at IS NOT NULL AND source_available_ts IS NOT NULL AND first_observed_at = source_available_ts)",
             name="ck_source_record_first_observed_basis_consistent",
         ),
         CheckConstraint(
             "availability_basis IS DISTINCT FROM 'snapshot' OR "
-            "(snapshot_available_at IS NOT NULL AND source_available_ts IS NOT NULL "
-            "AND snapshot_available_at = source_available_ts)",
+            "(snapshot_available_at IS NOT NULL AND source_available_ts IS NOT NULL AND snapshot_available_at = source_available_ts)",
             name="ck_source_record_snapshot_basis_consistent",
         ),
-        CheckConstraint(
-            "availability_basis IS DISTINCT FROM 'verified_access' "
-            "OR source_available_ts IS NOT NULL",
-            name="ck_source_record_verified_access_basis_consistent",
-        ),
-        CheckConstraint(
-            "original_filename IS NULL OR btrim(original_filename) <> ''",
-            name="ck_source_record_filename_nonempty",
-        ),
-        CheckConstraint(
-            "parser_version IS NULL OR btrim(parser_version) <> ''",
-            name="ck_source_record_parser_version_nonempty",
-        ),
+        CheckConstraint("availability_basis IS DISTINCT FROM 'verified_access' OR source_available_ts IS NOT NULL", name="ck_source_record_verified_access_basis_consistent"),
+        CheckConstraint("original_filename IS NULL OR btrim(original_filename) <> ''", name="ck_source_record_filename_nonempty"),
+        CheckConstraint("parser_version IS NULL OR btrim(parser_version) <> ''", name="ck_source_record_parser_version_nonempty"),
+        ForeignKeyConstraint(["match_id"], ["match.match_id"], name="fk_source_record_match_id_match"),
         Index("ix_source_record_match_id", "match_id"),
         Index("ix_source_record_source_event_ts", "source", "source_event_ts"),
-        Index(
-            "ix_source_record_source_available_ts",
-            "source_available_ts",
-            postgresql_where=text("source_available_ts IS NOT NULL"),
-        ),
+        Index("ix_source_record_source_available_ts", "source_available_ts", postgresql_where=text("source_available_ts IS NOT NULL")),
         Index("ix_source_record_ingest_ts", "ingest_ts"),
     )
 
@@ -146,9 +108,7 @@ class SourceRecord(Base):
     source: Mapped[str] = mapped_column(Text, nullable=False)
     _source_id: Mapped[str] = mapped_column("source_id", Text, nullable=False)
     source_revision: Mapped[int] = mapped_column(nullable=False, server_default="1")
-    match_id: Mapped[UUID | None] = mapped_column(
-        PostgreSQLUUID(as_uuid=True), ForeignKey("match.match_id", name="fk_source_record_match_id_match")
-    )
+    match_id: Mapped[UUID | None] = mapped_column(PostgreSQLUUID(as_uuid=True))
     source_event_ts: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     source_available_ts: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     source_published_ts: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -160,14 +120,10 @@ class SourceRecord(Base):
     raw_reference: Mapped[str | None] = mapped_column(Text)
     original_filename: Mapped[str | None] = mapped_column(Text)
     parser_version: Mapped[str | None] = mapped_column(Text)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP")
-    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP"))
 
     match: Mapped[Match | None] = relationship(back_populates="source_records")
-    result_observations: Mapped[list["ResultObservation"]] = relationship(
-        back_populates="source_record", foreign_keys="ResultObservation.source_record_id"
-    )
+    result_observations: Mapped[list["ResultObservation"]] = relationship(back_populates="source_record", foreign_keys="ResultObservation.source_record_id")
 
     @property
     def source_id(self) -> str:
@@ -857,3 +813,149 @@ class ActiveModel(Base):
         ),
         viewonly=True,
     )
+
+
+class SourceRegistryEntry(Base):
+    __tablename__ = "source_registry_entry"
+    __table_args__ = (
+        CheckConstraint("btrim(source_key) <> ''", name="ck_source_registry_source_key_nonempty"),
+        CheckConstraint("btrim(provider) <> ''", name="ck_source_registry_provider_nonempty"),
+        CheckConstraint("btrim(adapter_entrypoint) <> ''", name="ck_source_registry_adapter_nonempty"),
+        CheckConstraint("capture_interval_seconds IS NULL OR capture_interval_seconds > 0", name="ck_source_registry_interval_positive"),
+        CheckConstraint("jsonb_typeof(coverage) = 'object'", name="ck_source_registry_coverage_object"),
+        CheckConstraint("jsonb_typeof(data_types) = 'array'", name="ck_source_registry_data_types_array"),
+        CheckConstraint("jsonb_typeof(availability_capabilities) = 'array'", name="ck_source_registry_availability_array"),
+        Index("ix_source_registry_enabled", "enabled"),
+    )
+
+    source_key: Mapped[str] = mapped_column(Text, primary_key=True)
+    provider: Mapped[str] = mapped_column(Text, nullable=False)
+    coverage: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    data_types: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
+    adapter_entrypoint: Mapped[str] = mapped_column(Text, nullable=False)
+    reliability_class: Mapped[str] = mapped_column(Text, nullable=False)
+    provenance_class: Mapped[str] = mapped_column(Text, nullable=False)
+    availability_capabilities: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
+    capture_interval_seconds: Mapped[int | None] = mapped_column(nullable=True)
+    enabled: Mapped[bool] = mapped_column(nullable=False, server_default=text("true"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP"))
+
+
+class CaptureRun(Base):
+    __tablename__ = "capture_run"
+    __table_args__ = (
+        ForeignKeyConstraint(["source_key"], ["source_registry_entry.source_key"], name="fk_capture_run_source_registry"),
+        ForeignKeyConstraint(["previous_capture_id"], ["capture_run.capture_id"], name="fk_capture_run_previous_capture"),
+        ForeignKeyConstraint(["duplicate_of_capture_id"], ["capture_run.capture_id"], name="fk_capture_run_duplicate_of"),
+        CheckConstraint("status IN ('succeeded', 'duplicate', 'failed')", name="ck_capture_run_status"),
+        CheckConstraint("record_count >= 0", name="ck_capture_run_record_count_nonnegative"),
+        CheckConstraint("snapshot_sha256 IS NULL OR (char_length(snapshot_sha256) = 64 AND snapshot_sha256 ~ '^[0-9a-f]{64}$')", name="ck_capture_run_snapshot_sha256"),
+        CheckConstraint("manifest_sha256 IS NULL OR (char_length(manifest_sha256) = 64 AND manifest_sha256 ~ '^[0-9a-f]{64}$')", name="ck_capture_run_manifest_sha256"),
+        CheckConstraint("status <> 'failed' OR error IS NOT NULL", name="ck_capture_run_failed_has_error"),
+        Index("ix_capture_run_source_captured_at", "source_key", text("capture_observed_at DESC")),
+        Index("ix_capture_run_status_captured_at", "status", text("capture_observed_at DESC")),
+        Index("ix_capture_run_snapshot_sha256", "snapshot_sha256"),
+    )
+
+    capture_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), primary_key=True)
+    source_key: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    capture_observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    snapshot_sha256: Mapped[str | None] = mapped_column(CHAR(64))
+    snapshot_path: Mapped[str | None] = mapped_column(Text)
+    manifest_path: Mapped[str | None] = mapped_column(Text)
+    manifest_sha256: Mapped[str | None] = mapped_column(CHAR(64))
+    record_count: Mapped[int] = mapped_column(nullable=False)
+    source_record_ids: Mapped[list[str]] = mapped_column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
+    previous_capture_id: Mapped[UUID | None] = mapped_column(PostgreSQLUUID(as_uuid=True))
+    duplicate_of_capture_id: Mapped[UUID | None] = mapped_column(PostgreSQLUUID(as_uuid=True))
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP"))
+
+
+class PredictionAttempt(Base):
+    __tablename__ = "prediction_attempt"
+    __table_args__ = (
+        ForeignKeyConstraint(["match_id", "sport_code"], ["match.match_id", "match.sport"], name="fk_prediction_attempt_match_sport"),
+        ForeignKeyConstraint(["market_identity_sha256", "sport_code"], ["market_definition.identity_sha256", "market_definition.sport_code"], name="fk_prediction_attempt_market_sport"),
+        CheckConstraint("prediction_mode IN ('STRICT_PRE_MATCH', 'RETROSPECTIVE_RESEARCH')", name="ck_prediction_attempt_mode"),
+        CheckConstraint("status IN ('qualified', 'unqualified', 'abstained', 'unavailable')", name="ck_prediction_attempt_status"),
+        CheckConstraint("attempt_revision >= 1", name="ck_prediction_attempt_revision_positive"),
+        CheckConstraint("jsonb_typeof(reasons) = 'array'", name="ck_prediction_attempt_reasons_array"),
+        CheckConstraint("jsonb_typeof(uncertainty) = 'object'", name="ck_prediction_attempt_uncertainty_object"),
+        CheckConstraint("jsonb_typeof(criteria) = 'object'", name="ck_prediction_attempt_criteria_object"),
+        CheckConstraint("status NOT IN ('qualified', 'unqualified') OR prediction_id IS NOT NULL", name="ck_prediction_attempt_valid_decision_has_prediction"),
+        CheckConstraint("status NOT IN ('abstained', 'unavailable') OR prediction_id IS NULL", name="ck_prediction_attempt_no_prediction_for_abstention"),
+        ForeignKeyConstraint(["prediction_id"], ["prediction.prediction_id"], name="fk_prediction_attempt_prediction"),
+        UniqueConstraint("match_id", "market_identity_sha256", "prediction_mode", "prediction_cutoff", "attempt_revision", name="uq_prediction_attempt_context_revision"),
+        Index("ix_prediction_attempt_match_cutoff", "match_id", text("prediction_cutoff DESC")),
+        Index("ix_prediction_attempt_market_status", "market_identity_sha256", "status"),
+    )
+
+    attempt_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), primary_key=True)
+    match_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
+    sport_code: Mapped[str] = mapped_column(Text, nullable=False)
+    market_identity_sha256: Mapped[str] = mapped_column(CHAR(64), nullable=False)
+    prediction_mode: Mapped[str] = mapped_column(Text, nullable=False)
+    prediction_cutoff: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    attempt_revision: Mapped[int] = mapped_column(nullable=False, server_default="1")
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    prediction_id: Mapped[UUID | None] = mapped_column(PostgreSQLUUID(as_uuid=True))
+    criteria_version: Mapped[str | None] = mapped_column(Text)
+    criteria: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    reasons: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
+    uncertainty: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP"))
+
+
+class PredictionSettlement(Base):
+    __tablename__ = "prediction_settlement"
+    __table_args__ = (
+        ForeignKeyConstraint(["supersedes_settlement_id", "prediction_id"], ["prediction_settlement.settlement_id", "prediction_settlement.prediction_id"], name="fk_settlement_supersedes_same_prediction"),
+        UniqueConstraint("settlement_id", "prediction_id", name="uq_settlement_id_prediction"),
+        UniqueConstraint("prediction_id", "settlement_revision", name="uq_settlement_prediction_revision"),
+        ForeignKeyConstraint(["prediction_id"], ["prediction.prediction_id"], name="fk_settlement_prediction"),
+        ForeignKeyConstraint(["result_observation_id"], ["result_observation.result_observation_id"], name="fk_settlement_result_observation"),
+        CheckConstraint("settlement_status IN ('pending', 'provisional', 'final', 'corrected', 'void')", name="ck_prediction_settlement_status"),
+        CheckConstraint("settlement_revision >= 1", name="ck_prediction_settlement_revision_positive"),
+        CheckConstraint("settlement_result IS NULL OR jsonb_typeof(settlement_result) = 'object'", name="ck_prediction_settlement_result_object"),
+        CheckConstraint("settlement_status NOT IN ('final', 'corrected') OR (result_observation_id IS NOT NULL AND settlement_result IS NOT NULL)", name="ck_prediction_final_settlement_has_evidence"),
+        Index("ix_settlement_prediction_revision", "prediction_id", "settlement_revision"),
+        Index("ix_settlement_status_settled_at", "settlement_status", "settled_at"),
+    )
+
+    settlement_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), primary_key=True)
+    prediction_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
+    result_observation_id: Mapped[UUID | None] = mapped_column(PostgreSQLUUID(as_uuid=True))
+    settlement_revision: Mapped[int] = mapped_column(nullable=False, server_default="1")
+    settlement_status: Mapped[str] = mapped_column(Text, nullable=False)
+    settlement_result: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    supersedes_settlement_id: Mapped[UUID | None] = mapped_column(PostgreSQLUUID(as_uuid=True))
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    reason: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("CURRENT_TIMESTAMP"))
+
+
+class ModelPromotionDecision(Base):
+    __tablename__ = "model_promotion_decision"
+    __table_args__ = (
+        ForeignKeyConstraint(["model_id", "model_version"], ["model.model_id", "model.model_version"], name="fk_promotion_model_version"),
+        ForeignKeyConstraint(["evaluation_id", "model_id", "model_version"], ["model_evaluation.evaluation_id", "model_evaluation.model_id", "model_evaluation.model_version"], name="fk_promotion_evaluation_model_version"),
+        CheckConstraint("decision IN ('promoted', 'rejected', 'deferred')", name="ck_model_promotion_decision"),
+        CheckConstraint("btrim(criteria_version) <> ''", name="ck_model_promotion_criteria_version_nonempty"),
+        CheckConstraint("btrim(reason) <> ''", name="ck_model_promotion_reason_nonempty"),
+        CheckConstraint("jsonb_typeof(evidence) = 'object'", name="ck_model_promotion_evidence_object"),
+        Index("ix_model_promotion_model_decided_at", "model_id", text("decided_at DESC")),
+    )
+
+    decision_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), primary_key=True)
+    model_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
+    model_version: Mapped[str] = mapped_column(Text, nullable=False)
+    evaluation_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), nullable=False)
+    decision: Mapped[str] = mapped_column(Text, nullable=False)
+    criteria_version: Mapped[str] = mapped_column(Text, nullable=False)
+    decided_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    evidence: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)

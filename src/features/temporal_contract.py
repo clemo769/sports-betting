@@ -12,7 +12,7 @@ EVENT_TIME_RULE = "Use the scheduled/source event time; historical results requi
 PREDICTION_CUTOFF_RULE = "A feature is usable only when availability_time <= prediction_cutoff."
 UNKNOWN_AVAILABILITY_RULE = "Event or ingestion time is not a publication-time substitute; unknown availability remains unproven."
 SAME_EVENT_TIME_RULE = "Results at an identical event timestamp are applied after the timestamp group, never to one another."
-OPENFOOTBALL_AVAILABILITY_RULE = "OpenFootball source_available_ts is the public GitHub commit time for the exact file snapshot; it is an update bound, not proof of original publication."
+OPENFOOTBALL_AVAILABILITY_RULE = "An OpenFootball Git commit timestamp is not evidence of source availability or individual publication."
 
 
 def validate_prediction_mode(value: str | PredictionMode) -> PredictionMode:

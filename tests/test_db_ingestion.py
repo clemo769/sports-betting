@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -19,6 +20,7 @@ from src.db.result_finality import explicit_non_final_result_evidence
 from scripts.persist_linked_matches import load_linked_records, load_verified_event_times
 from src.normalization.team_aliases import team_identity_evidence
 from src.source_evidence import build_source_row_evidence
+from src.temporal import PredictionMode
 
 
 class FakeSession:
@@ -972,6 +974,129 @@ def test_feature_set_rejects_unknown_or_late_source_availability(availability, e
 
     assert session.added == []
     assert not session.flushed
+
+
+@pytest.mark.parametrize(
+    ("basis", "first_observed", "raw_reference", "error"),
+    [
+        (None, None, None, "unverified or conflicting availability"),
+        ("first_observed", datetime(2024, 5, 12, 13, 0, tzinfo=timezone.utc), None, "must equal first_observed_at"),
+        (
+            "snapshot",
+            None,
+            json.dumps({
+                "source_snapshot_id": "snapshot-1",
+                "source_snapshot_sha256": "a" * 64,
+                "source_row_evidence": {"availability": {"status": "unknown"}},
+            }),
+            "conflicts with source-row evidence",
+        ),
+    ],
+)
+def test_strict_feature_persistence_rejects_unverified_source_timestamps(
+    basis, first_observed, raw_reference, error
+):
+    session = FakeSession()
+    source_record_id = uuid4()
+    cutoff = datetime(2024, 5, 12, 14, 0, tzinfo=timezone.utc)
+    session.lookup[(SourceRecord, source_record_id)] = SourceRecord(
+        source_record_id=source_record_id,
+        source="test-provider",
+        source_id="test:1",
+        source_revision=1,
+        source_available_ts=cutoff,
+        first_observed_at=first_observed,
+        snapshot_available_at=cutoff if basis == "snapshot" else None,
+        availability_basis=basis,
+        source_available_ref="access-proof",
+        ingest_ts=cutoff,
+        raw_reference=raw_reference,
+    )
+
+    with pytest.raises(ValueError, match=error):
+        ingestion._validate_source_availability(
+            session, [str(source_record_id)], cutoff, PredictionMode.STRICT_PRE_MATCH
+        )
+
+
+def test_legacy_openfootball_commit_is_unknown_for_feature_persistence():
+    session = FakeSession()
+    source_record_id = uuid4()
+    cutoff = datetime(2024, 5, 12, 14, 0, tzinfo=timezone.utc)
+    session.lookup[(SourceRecord, source_record_id)] = SourceRecord(
+        source_record_id=source_record_id,
+        source="openfootball",
+        source_id="season:0",
+        source_revision=1,
+        source_available_ts=cutoff,
+        snapshot_available_at=cutoff,
+        availability_basis="snapshot",
+        source_available_ref="commit",
+        ingest_ts=cutoff,
+        raw_reference=json.dumps({
+            "source_repository": "openfootball/football.json",
+            "source_snapshot_id": "github:openfootball/football.json:season@commit",
+            "snapshot_sha256": "a" * 64,
+            "source_commit_sha": "commit",
+        }),
+    )
+    reference = {
+        "source_availability_evidence": [{
+            "source_record_id": str(source_record_id),
+            "availability_status": "unknown",
+            "source_available_at": None,
+        }],
+        "target_match_metadata": {"fields": {}},
+        "prior_match_metadata": [],
+    }
+
+    with pytest.raises(ValueError, match="unverified or conflicting availability"):
+        ingestion._validate_source_availability(
+            session, [str(source_record_id)], cutoff, PredictionMode.STRICT_PRE_MATCH
+        )
+    ingestion._validate_source_availability(
+        session, [str(source_record_id)], cutoff,
+        PredictionMode.RETROSPECTIVE_RESEARCH, reference,
+    )
+
+    match_id = uuid4()
+    scheduled = cutoff + timedelta(hours=1)
+    evidence = reference["source_availability_evidence"][0]
+    evidence["snapshot_id"] = "github:openfootball/football.json:season@commit"
+    evidence["snapshot_sha256"] = "a" * 64
+    metadata = {
+        "match_id": str(match_id),
+        "fields": {"scheduled_event_time": {"value": scheduled.isoformat(), "evidence": []}},
+    }
+    identity = {
+        "match_id": str(match_id),
+        "prediction_mode": PredictionMode.RETROSPECTIVE_RESEARCH.value,
+        "prediction_cutoff": cutoff.isoformat(),
+        "scheduled_event_time_at_cutoff": scheduled.isoformat(),
+        "target_match_metadata": metadata,
+        "prior_match_metadata": [],
+        "result_finality_evidence": [],
+        "source_availability_evidence": reference["source_availability_evidence"],
+        "source_record_ids": [str(source_record_id)],
+        "result_observation_ids": [],
+        "source_snapshot_ids": [evidence["snapshot_id"]],
+    }
+    selection_hash = hashlib.sha256(
+        json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    reference.update({
+        **identity,
+        "snapshot_ids": identity["source_snapshot_ids"],
+        "snapshot_id": f"asof-selection-sha256:{selection_hash}",
+    })
+    ingestion._validate_complete_source_reference(
+        session,
+        source_data_reference=reference,
+        match_id=match_id,
+        prediction_cutoff=cutoff,
+        prediction_mode=PredictionMode.RETROSPECTIVE_RESEARCH,
+        scheduled_event_time_at_cutoff=scheduled,
+    )
 
 
 def test_feature_set_allows_source_availability_at_cutoff():

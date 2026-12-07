@@ -1,0 +1,96 @@
+{
+  "benchmark_version": "market-benchmark-v1",
+  "class_labels": {
+    "0": "negative",
+    "1": "positive"
+  },
+  "dataset_sha256": "265669ebb85ff152fc41353310d349998bafdaadb3cbd544802b7f519cbe6b34",
+  "feature_names": [
+    "home_elo",
+    "away_elo",
+    "home_form_last3",
+    "away_form_last3"
+  ],
+  "feature_names_sha256": "c932ce4189a18021ee1ad50b7a1db63865f88a84d339bd67af63e507648fab08",
+  "feature_set_version": "retrospective-fdco-features-v2",
+  "hyperparameters": {
+    "C": 1.0,
+    "class_weight": null,
+    "max_iter": 3000,
+    "solver": "lbfgs"
+  },
+  "market_identity": {
+    "identity_spec_version": "v1",
+    "market_code": "OVER_UNDER_CARDS_UNWEIGHTED",
+    "sport_code": "soccer",
+    "variant_parameters": [
+      "object",
+      [
+        [
+          "line",
+          [
+            "decimal",
+            "3.5"
+          ]
+        ],
+        [
+          "period",
+          [
+            "string",
+            "FULL_TIME"
+          ]
+        ]
+      ]
+    ]
+  },
+  "market_key": "market_6_cards_unweighted_ou_35",
+  "model": "logistic_regression",
+  "model_variant": "legacy_elo_form",
+  "prediction_mode": "RETROSPECTIVE_RESEARCH",
+  "random_seed": 42,
+  "runtime_versions": {
+    "joblib": "1.5.3",
+    "numpy": "2.5.2",
+    "pandas": "3.0.5",
+    "pyarrow": "25.0.1",
+    "python": "3.14.2",
+    "scikit-learn": "1.9.0"
+  },
+  "split_policy": {
+    "final_fit_splits": [
+      "train"
+    ],
+    "method": "saved chronological event-group splits",
+    "split_metadata": {
+      "test": {
+        "event_groups": 70,
+        "first_event_time": "2024-03-03T15:30:00+00:00",
+        "last_event_time": "2024-05-19T16:00:00+00:00",
+        "observations": 114,
+        "sample_indices_sha256": "b6d169ce386903ccaf9048e93cddf568b177e577103ffad97a8d583882a156ed"
+      },
+      "train": {
+        "event_groups": 324,
+        "first_event_time": "2022-08-05T20:00:00+00:00",
+        "last_event_time": "2023-12-16T15:00:00+00:00",
+        "observations": 543,
+        "sample_indices_sha256": "3a8732da1e219a6fde663bd699240c3846460c6b484c91c59836e614b3b334bf"
+      },
+      "val": {
+        "event_groups": 69,
+        "first_event_time": "2023-12-16T17:30:00+00:00",
+        "last_event_time": "2024-03-03T13:00:00+00:00",
+        "observations": 102,
+        "sample_indices_sha256": "bdf41bcc4b52e2d7a697b91e8f1ad7fd431b571bd2509b3996abbb70c9c206d0"
+      }
+    },
+    "test_used_for": "final evaluation only"
+  },
+  "splits_sha256": "1764e4b67013f607a4c21ce8e64ec326b299e006bd34ef580b6c4559d5cac301",
+  "target_column": "label_cards_unweighted_ou_35",
+  "target_definition": {
+    "positive_class": "over",
+    "rule": "HY + AY + HR + AR >= 4"
+  },
+  "training_timestamp": "2026-12-07T08:43:38.868480+00:00"
+}

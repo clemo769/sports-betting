@@ -1,0 +1,158 @@
+{
+  "baseline_candidate_in_existing_selection": false,
+  "benchmark_run_id": "20261207T084338Z-f1abd17b",
+  "markets": {
+    "market_1_ou_25": {
+      "selected_model": "random_forest",
+      "selected_model_worse_than_validation_baseline": true,
+      "selection_considered_baseline_candidate": false,
+      "test_model_log_loss": {
+        "logistic_regression": 0.8523823784697172,
+        "random_forest": 0.6633655063372939
+      },
+      "test_models_beating_baseline": [
+        "random_forest"
+      ],
+      "test_training_frequency_baseline_log_loss": 0.6698091755690396,
+      "validation_model_log_loss": {
+        "logistic_regression": 0.8146006304902603,
+        "random_forest": 0.6593188490749038
+      },
+      "validation_models_beating_baseline": [],
+      "validation_training_frequency_baseline_log_loss": 0.6552561515826997
+    },
+    "market_2_1x2": {
+      "selected_model": "random_forest",
+      "selected_model_worse_than_validation_baseline": false,
+      "selection_considered_baseline_candidate": false,
+      "test_model_log_loss": {
+        "logistic_regression": 1.5300183111753782,
+        "random_forest": 0.9818093907158381
+      },
+      "test_models_beating_baseline": [
+        "random_forest"
+      ],
+      "test_training_frequency_baseline_log_loss": 1.0605545073232072,
+      "validation_model_log_loss": {
+        "logistic_regression": 1.496329152795862,
+        "random_forest": 1.0343397792804594
+      },
+      "validation_models_beating_baseline": [
+        "random_forest"
+      ],
+      "validation_training_frequency_baseline_log_loss": 1.0644951733700072
+    },
+    "market_3_btts": {
+      "selected_model": "random_forest",
+      "selected_model_worse_than_validation_baseline": false,
+      "selection_considered_baseline_candidate": false,
+      "test_model_log_loss": {
+        "logistic_regression": 0.9618323796130189,
+        "random_forest": 0.6899694224823716
+      },
+      "test_models_beating_baseline": [],
+      "test_training_frequency_baseline_log_loss": 0.6774251414802978,
+      "validation_model_log_loss": {
+        "logistic_regression": 0.757290568589004,
+        "random_forest": 0.6592755818970072
+      },
+      "validation_models_beating_baseline": [
+        "random_forest"
+      ],
+      "validation_training_frequency_baseline_log_loss": 0.6737558223020649
+    },
+    "market_4_corners_ou_85": {
+      "selected_model": "random_forest",
+      "selected_model_worse_than_validation_baseline": true,
+      "selection_considered_baseline_candidate": false,
+      "test_model_log_loss": {
+        "logistic_regression": 1.0251462859645144,
+        "random_forest": 0.5769571686855982
+      },
+      "test_models_beating_baseline": [],
+      "test_training_frequency_baseline_log_loss": 0.5635513071832396,
+      "validation_model_log_loss": {
+        "logistic_regression": 1.03981515882262,
+        "random_forest": 0.5909359371182189
+      },
+      "validation_models_beating_baseline": [],
+      "validation_training_frequency_baseline_log_loss": 0.5685585623575635
+    },
+    "market_5_corners_ou_95": {
+      "selected_model": "random_forest",
+      "selected_model_worse_than_validation_baseline": true,
+      "selection_considered_baseline_candidate": false,
+      "test_model_log_loss": {
+        "logistic_regression": 0.9861829892428136,
+        "random_forest": 0.6801602763224515
+      },
+      "test_models_beating_baseline": [],
+      "test_training_frequency_baseline_log_loss": 0.6698091755690396,
+      "validation_model_log_loss": {
+        "logistic_regression": 0.9477038775583603,
+        "random_forest": 0.6893979775490898
+      },
+      "validation_models_beating_baseline": [],
+      "validation_training_frequency_baseline_log_loss": 0.6707405691041654
+    },
+    "market_6_cards_unweighted_ou_35": {
+      "selected_model": "random_forest",
+      "selected_model_worse_than_validation_baseline": false,
+      "selection_considered_baseline_candidate": false,
+      "test_model_log_loss": {
+        "logistic_regression": 0.8796634836615003,
+        "random_forest": 0.7045978842297144
+      },
+      "test_models_beating_baseline": [],
+      "test_training_frequency_baseline_log_loss": 0.6892980947344041,
+      "validation_model_log_loss": {
+        "logistic_regression": 0.8943076166101246,
+        "random_forest": 0.6641143119274646
+      },
+      "validation_models_beating_baseline": [
+        "random_forest"
+      ],
+      "validation_training_frequency_baseline_log_loss": 0.6723962514408071
+    },
+    "market_7_cards_weighted_ou_35": {
+      "selected_model": "random_forest",
+      "selected_model_worse_than_validation_baseline": false,
+      "selection_considered_baseline_candidate": false,
+      "test_model_log_loss": {
+        "logistic_regression": 0.7933330216723641,
+        "random_forest": 0.6881514806683202
+      },
+      "test_models_beating_baseline": [],
+      "test_training_frequency_baseline_log_loss": 0.6833122845004028,
+      "validation_model_log_loss": {
+        "logistic_regression": 0.8418078140174035,
+        "random_forest": 0.6518610467084461
+      },
+      "validation_models_beating_baseline": [
+        "random_forest"
+      ],
+      "validation_training_frequency_baseline_log_loss": 0.665669316217118
+    }
+  },
+  "model_candidates": [
+    "logistic_regression",
+    "random_forest"
+  ],
+  "random_seed": 42,
+  "selected_despite_worse_validation_baseline": [
+    "market_1_ou_25",
+    "market_4_corners_ou_85",
+    "market_5_corners_ou_95"
+  ],
+  "selection_metric": "validation log loss",
+  "test_markets_with_model_beating_baseline": [
+    "market_1_ou_25",
+    "market_2_1x2"
+  ],
+  "validation_markets_with_model_beating_baseline": [
+    "market_2_1x2",
+    "market_3_btts",
+    "market_6_cards_unweighted_ou_35",
+    "market_7_cards_weighted_ou_35"
+  ]
+}

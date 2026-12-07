@@ -20,6 +20,22 @@ python scripts/run_scrapers.py --league "premier-league" --season "2023"
 
 Data will be written under `data/` as raw JSON and odds timeseries.
 
+To capture OpenFootball response bytes and a separate manifest for each fetch:
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.fetch_openfootball --season 2026-27 --league premier-league --outdir data\processed --capture-dir data\source_captures\openfootball
+```
+
+Snapshots are content-addressed; capture manifests retain each observation and
+the provider's commit timestamp separately. Captured CSV rows reference the
+specific manifest and its SHA-256, but those capture fields are not yet persisted
+to the database. This is a capture foundation, not
+validated strict-availability evidence: captured rows remain unknown to strict
+as-of selection. OpenFootball row positions are not stable provider match IDs.
+The commit timestamp is preserved as revision metadata, not treated as source
+availability; existing OpenFootball commit-time records are also ineligible in
+strict mode and remain available for retrospective research with unknown status.
+
 1. Start the read-only API (PostgreSQL must be running and `.env` configured):
 
 ```powershell
@@ -34,7 +50,7 @@ Build an evidence-aware training dataset from database-backed as-of selections. 
 .\.venv\Scripts\python.exe -m src.features.feature_builder --prediction-mode STRICT_PRE_MATCH --prediction-cutoffs data\processed\prediction_cutoffs.json --label-cutoff 2026-11-09T23:59:59Z --league <league> --season <season> --feature-version <feature-version> --schema-version <schema-version> --feature-generation-version <build-id> --out data\processed\training_dataset.parquet
 ```
 
-Train and optionally register only from that evidence-aware artifact. `DATABASE_URL` may be supplied in the environment or `.env` file. Each registered run receives a new training-run UUID; its status remains `unevaluated`.
+Train and optionally register only from that evidence-aware artifact. `DATABASE_URL` may be supplied in the environment or `.env` file. Each registered run receives a new training-run UUID. The current single-model evaluation is recorded as `failed` for promotion because it does not establish a baseline comparison and uncertainty; finite metrics alone do not qualify a model.
 The model-lineage schema must already be at Alembic head `0007_model_lineage`; training does not apply migrations.
 
 ```powershell

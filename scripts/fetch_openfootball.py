@@ -12,6 +12,7 @@ import pandas as pd
 import requests
 
 from src.normalization.team_aliases import team_identity_evidence
+from src.ingestion.openfootball_capture import capture_openfootball_snapshot
 from src.source_evidence import build_source_row_evidence
 from src.temporal import (
     load_venue_metadata,
@@ -27,11 +28,8 @@ LEAGUE_FILES = {
 
 
 class SourceSnapshotMetadata(TypedDict):
-    source_available_ts: str
     source_available_ref: str
-    source_published_ts: str | None
-    snapshot_available_at: str
-    availability_basis: str
+    source_commit_timestamp: str
     source_repository: str
     source_file_path: str
     source_snapshot_id: str
@@ -80,11 +78,8 @@ def source_snapshot_metadata(season: str, league: str) -> SourceSnapshotMetadata
         raise RuntimeError(f"No commit SHA found for OpenFootball file {path}")
     repository = "openfootball/football.json"
     return {
-        "source_available_ts": commit_timestamp.isoformat(),
         "source_available_ref": commit_sha,
-        "source_published_ts": None,
-        "snapshot_available_at": commit_timestamp.isoformat(),
-        "availability_basis": "snapshot",
+        "source_commit_timestamp": commit_timestamp.isoformat(),
         "source_repository": repository,
         "source_file_path": path,
         "source_snapshot_id": f"github:{repository}:{path}@{commit_sha}",
@@ -128,13 +123,25 @@ def fetch_matches(
     league: str,
     outdir: Path,
     venue_metadata: Mapping[str, Mapping[str, str]] | None = None,
+    capture_dir: Path | None = None,
 ) -> Path:
     snapshot = source_snapshot_metadata(season, league)
     url = build_url(season, league, snapshot["source_available_ref"])
     response = requests.get(url, timeout=30)
     response.raise_for_status()
     snapshot_bytes = response.content
-    payload: object = response.json()
+    capture = None
+    if capture_dir is not None:
+        snapshot["source_snapshot_id"] = f"prospective:{snapshot['source_snapshot_id']}"
+        capture = capture_openfootball_snapshot(
+            content=snapshot_bytes,
+            snapshot_id=snapshot["source_snapshot_id"],
+            source_file_path=snapshot["source_file_path"],
+            commit_sha=snapshot["source_commit_sha"],
+            commit_timestamp=snapshot["source_commit_timestamp"],
+            capture_dir=capture_dir,
+        )
+    payload: object = json.loads(snapshot_bytes)
     if not _is_json_object(payload):
         raise RuntimeError("OpenFootball response is not a JSON object")
     matches_value: object = payload.get("matches")
@@ -205,12 +212,35 @@ def fetch_matches(
 
         score: dict[str, Any] = match.get("score") or {}
         full_time: list[Any] = score.get("ft") or [None, None]
+        availability: dict[str, Any] = {
+            "status": "unknown",
+            "basis": None,
+            "available_at": None,
+            "snapshot_available_at": None,
+            "provider_published_at": None,
+            "available_ref": snapshot["source_available_ref"],
+            "interpretation": (
+                "Git commit time does not establish public availability or individual match publication"
+            ),
+        }
+        if capture is not None:
+            availability = {
+                "status": "unknown",
+                "basis": None,
+                "available_at": None,
+                "snapshot_available_at": None,
+                "provider_published_at": None,
+                "available_ref": snapshot["source_available_ref"],
+                "interpretation": "Capture evidence is not yet validated by strict as-of selection",
+            }
         raw_reference = json.dumps({
             "provider": "openfootball",
+            **({"captured_snapshot_path": capture["snapshot_path"]} if capture else {}),
             "source_repository": snapshot["source_repository"],
             "source_file_path": snapshot["source_file_path"],
             "source_snapshot_id": snapshot["source_snapshot_id"],
             "source_commit_sha": snapshot["source_commit_sha"],
+            "source_commit_timestamp": snapshot["source_commit_timestamp"],
             "snapshot_sha256": snapshot_sha256,
             "source_record_index": index,
             "source_event_date_raw": raw_date,
@@ -230,18 +260,7 @@ def fetch_matches(
                 filename=LEAGUE_FILES[league],
                 row_locator={"type": "matches_array_index", "value": index},
                 raw_row_content=match,
-                availability={
-                    "status": "snapshot_available",
-                    "basis": snapshot["availability_basis"],
-                    "available_at": snapshot["source_available_ts"],
-                    "snapshot_available_at": snapshot["snapshot_available_at"],
-                    "provider_published_at": None,
-                    "available_ref": snapshot["source_available_ref"],
-                    "interpretation": (
-                        "Git commit time establishes this file snapshot's availability, "
-                        "not individual match publication"
-                    ),
-                },
+                availability=availability,
                 logical_identity_unavailable_reason=(
                     "OpenFootball rows do not provide a stable provider-issued match identifier"
                 ),
@@ -285,14 +304,14 @@ def fetch_matches(
             "source_id": source_id,
             "source_event_ts": event_time_text,
             "source_published_ts": None,
-            "source_available_ts": snapshot["source_available_ts"],
+            "source_available_ts": availability["available_at"],
             "source_available_ref": snapshot["source_available_ref"],
             "source_repository": snapshot["source_repository"],
             "source_file_path": snapshot["source_file_path"],
             "source_commit_sha": snapshot["source_commit_sha"],
             "first_observed_at": None,
-            "snapshot_available_at": snapshot["snapshot_available_at"],
-            "availability_basis": snapshot["availability_basis"],
+            "snapshot_available_at": availability["snapshot_available_at"],
+            "availability_basis": availability["basis"],
             "source_snapshot_id": snapshot["source_snapshot_id"],
             "source_snapshot_sha256": snapshot_sha256,
             "snapshot_row_identity": json.loads(raw_reference)["source_row_evidence"]["identity"]["snapshot_scoped_row_id"],
@@ -300,6 +319,12 @@ def fetch_matches(
             "original_filename": LEAGUE_FILES[league],
             "parser_version": "fetch_openfootball_v1",
             "raw_reference": raw_reference,
+            **({
+                "capture_id": capture["capture_id"],
+                "capture_observed_at": capture["capture_observed_at"],
+                "capture_manifest_path": capture["capture_manifest_path"],
+                "capture_manifest_sha256": capture["capture_manifest_sha256"],
+            } if capture else {}),
         })
 
     outdir.mkdir(parents=True, exist_ok=True)
@@ -335,10 +360,14 @@ def main() -> None:
     parser.add_argument("--league", default="premier-league")
     parser.add_argument("--outdir", default="data/processed")
     parser.add_argument("--venue-metadata", type=Path, default=None)
+    parser.add_argument("--capture-dir", type=Path, default=None)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     metadata = load_venue_metadata(args.venue_metadata) if args.venue_metadata else None
-    fetch_matches(args.season, args.league, Path(args.outdir), venue_metadata=metadata)
+    fetch_matches(
+        args.season, args.league, Path(args.outdir),
+        venue_metadata=metadata, capture_dir=args.capture_dir,
+    )
 
 
 if __name__ == "__main__":

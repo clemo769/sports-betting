@@ -1,0 +1,8 @@
+{
+  "feature_names": [
+    "home_elo",
+    "away_elo",
+    "home_form_last3",
+    "away_form_last3"
+  ]
+}

@@ -1,0 +1,31 @@
+{
+  "code": {
+    "git_commit": "62ac2df470cd75289ce3188bb2447588f0071855",
+    "source_files": {
+      "src/features/benchmark_market_models.py": "b7b1c0f89fb560acb51dbf5992891105190cc54beb1edfef74b31c5d94534d68",
+      "src/features/build_fdco_features.py": "07649144875f99e93de7723b22f8f08ccf80b11fcb1948fb7cd2034e3342bd2b",
+      "src/features/build_market_datasets.py": "391cb074d170089ae405fb6e4efcae6e316ea1053ff763afd35d045f22c2a38a",
+      "src/features/feature_builder.py": "cf7d0991288b8a56288a0b89eb5651bed2774774b4345dd929841f50dc9401cf",
+      "src/features/feature_metadata.py": "cde6de18b93df1eec3510b6bde043362ed72c7db8c6a0f0c2602641ca913a59f",
+      "src/features/temporal_contract.py": "15cd316eac4a7eb639e6508b2783d769094d306a1280c843c8972f9e2d55ba91",
+      "src/market_identity.py": "9e8a8ab252937468b5a5eb1cae8093c55ec36d3e8547a1d0a7edc296af8720b2",
+      "src/models/artifact_storage.py": "e6fee53cec5c8bba54da6af07953de5f3476869ffafd4000f31e4c67e7875d4f"
+    },
+    "source_files_sha256": "dfffbfaffd1992099a5dc5b93179bfb6eda5e4fdfac15580928593bcbbd60956"
+  },
+  "dataset_sha256": "8f823b607a0d8e96a8bddfe769b49fe3843e079c4cfd68d4320786f69b523142",
+  "feature_group": "goals_rest_plus_opponent_adjusted",
+  "feature_names_sha256": "763063ec2e4d3dee1c510a579668989b2759378e4fbc6c36e78e9a880cf2d8b8",
+  "market_key": "market_2_1x2",
+  "prediction_mode": "RETROSPECTIVE_RESEARCH",
+  "runtime_versions": {
+    "joblib": "1.5.3",
+    "numpy": "2.5.2",
+    "pandas": "3.0.5",
+    "pyarrow": "25.0.1",
+    "python": "3.14.2",
+    "scikit-learn": "1.9.0"
+  },
+  "splits_sha256": "1764e4b67013f607a4c21ce8e64ec326b299e006bd34ef580b6c4559d5cac301",
+  "training_timestamp": "2026-12-07T08:32:24.427094+00:00"
+}

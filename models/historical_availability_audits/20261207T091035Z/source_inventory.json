@@ -1,0 +1,255 @@
+{
+  "benchmark_market_dataset": {
+    "columns": 176,
+    "path": "data/processed/market_datasets/market_1_ou_25/features.parquet",
+    "rows": 759,
+    "sha256": "0b34590d867a1e140e9afd764ef20da2a84fa816d90acbae6a86556935e71266"
+  },
+  "benchmark_market_summary_sha256": {
+    "market_1_ou_25": "94f5ea5c20a92611c3e2bdfeb6eecc8df0da78f5e76cdd4a42efeb0f86f00e93",
+    "market_2_1x2": "554ffed7a14bcc4c4dba8796ff557d14337f5dab6560be178fa8be6fad92a889",
+    "market_3_btts": "f6ce1d5fc0a6f7e8d93618cd186c0294bd7c41f148baacf8e5ffb3bf86c5aab5",
+    "market_4_corners_ou_85": "8c585fe3736e2e40da0fda8a1fa516965a909239309e25258dc4c0850dee67af",
+    "market_5_corners_ou_95": "53305c7d6f7da44ce37c08a61a01966f1d6248f91995b4bf693cbab8b25851de",
+    "market_6_cards_unweighted_ou_35": "bca6b96d6512f074c54ef7675896b252362b8ed1b6d4b00dda5c62e57cd5bce5",
+    "market_7_cards_weighted_ou_35": "bf0ea2975dc5f6beec5b2adfbd58e78b9b3b73ba1bd5a8714131049b5eefdbbd"
+  },
+  "benchmark_run_id": "20261207T084338Z-f1abd17b",
+  "canonical_fdco_sources": {
+    "availability_field_counts": {
+      "availability_basis": {
+        "non_null_rows": 0,
+        "total_rows": 760
+      },
+      "first_observed_at": {
+        "non_null_rows": 0,
+        "total_rows": 760
+      },
+      "snapshot_available_at": {
+        "non_null_rows": 0,
+        "total_rows": 760
+      },
+      "source_available_ts": {
+        "non_null_rows": 0,
+        "total_rows": 760
+      },
+      "source_published_ts": {
+        "non_null_rows": 0,
+        "total_rows": 760
+      }
+    },
+    "exact_match_id_overlap_with_market_dataset": 0,
+    "path": "data/processed/matches_canonical.csv",
+    "rows": 760,
+    "snapshot_hash_count": 2,
+    "snapshot_id_count": 2,
+    "sources": {
+      "football-data.co.uk": 760
+    }
+  },
+  "excluded_for_leakage_feature_count": 0,
+  "existing_as_of_lineage": {
+    "feature_builder_records_contributing_source_record_ids": true,
+    "feature_builder_records_source_availability_evidence": true,
+    "feature_set_schema_supports_snapshot_ids_and_source_record_ids": true,
+    "migration_required": false
+  },
+  "expanded_retrospective_dataset": {
+    "columns": 176,
+    "feature_level_source_provenance_columns": [],
+    "path": "data/processed/retrospective_research_dataset_fdco_expanded.parquet",
+    "rows": 759,
+    "sha256": "2bc3783c894fe410b7cabd0539f57d8b229cba3713acf755ab849e189427efdc"
+  },
+  "feature_classification_counts": {
+    "INSUFFICIENT_PROVENANCE": 144
+  },
+  "feature_count": 144,
+  "feature_generation_validation": {
+    "current_build_fdco_features_output_matches_all_140_columns": true,
+    "fdco_derived_feature_count": 140,
+    "legacy_elo_full_columns_reproduced_count": 0,
+    "legacy_form_finite_values_match_count": 2,
+    "legacy_form_full_columns_reproduced_count": 0
+  },
+  "implementation_file_sha256": {
+    "scripts/fetch_openfootball.py": "ebac2a90722c31c005ede97ea4f1382efa84d92ed679e56b46b7b23c9fc3bc16",
+    "scripts/parse_fdco_csv.py": "197392df3a64932b119f9fea33df77349d982b9b2d15b58434a4f573681a644a",
+    "scripts/persist_canonical_matches.py": "f08307f0d27b88d5ce66ff9f87b3a754de26cec7658a830299f0b1d4ef7993bc",
+    "src/db/as_of.py": "62cccadadfe36d44dac0d5318d6a32863e2dce0083e81a83178c0106d68fca21",
+    "src/db/models.py": "f9a25dae0906914a7632486d5516ecf1c5dbf79c01bc699f3f6df3f446788317",
+    "src/features/benchmark_market_models.py": "75c1184e8ec3ce2a344f1778bb465fc4726df60aa8c3fbe5aaa596a7cd854905",
+    "src/features/feature_builder.py": "cf7d0991288b8a56288a0b89eb5651bed2774774b4345dd929841f50dc9401cf",
+    "src/features/feature_metadata.py": "cde6de18b93df1eec3510b6bde043362ed72c7db8c6a0f0c2602641ca913a59f",
+    "src/features/temporal_contract.py": "15cd316eac4a7eb639e6508b2783d769094d306a1280c843c8972f9e2d55ba91",
+    "src/features/training_data.py": "c9cc2f8f827f0bdff4208d9bfba32c06da795183d9d7e4f6e0f1054355bc5df8",
+    "src/source_evidence.py": "6b96e273426d9f721ed5974fb08b38a71a521c67fdc2d7f31fb92f140b0cb89b"
+  },
+  "legacy_feature_lineage": {
+    "conclusion": "Current Elo does not reproduce stored ratings. Current form finite values agree where both are defined, but the stored missingness pattern is not reproduced. Original producer/source-row lineage remains incomplete.",
+    "current_canonical_match_id_overlap": 0,
+    "features_batch_match_id_overlap": 0,
+    "legacy_base_id_overlap": 759,
+    "match_ids_exactly_match_retrospective_base": true,
+    "path": "data/processed/legacy_features.parquet",
+    "reproduction_by_current_code": {
+      "away_elo": {
+        "finite_value_max_absolute_difference": 158.54285257960578,
+        "finite_values_match_where_both_defined": false,
+        "full_column_reproduced": false,
+        "missingness_mismatch_count": 0,
+        "recomputed_missing_count": 0,
+        "stored_missing_count": 0
+      },
+      "away_form_last3": {
+        "finite_value_max_absolute_difference": 0.0,
+        "finite_values_match_where_both_defined": true,
+        "full_column_reproduced": false,
+        "missingness_mismatch_count": 363,
+        "recomputed_missing_count": 46,
+        "stored_missing_count": 409
+      },
+      "home_elo": {
+        "finite_value_max_absolute_difference": 153.50384827797689,
+        "finite_values_match_where_both_defined": false,
+        "full_column_reproduced": false,
+        "missingness_mismatch_count": 0,
+        "recomputed_missing_count": 0,
+        "stored_missing_count": 0
+      },
+      "home_form_last3": {
+        "finite_value_max_absolute_difference": 0.0,
+        "finite_values_match_where_both_defined": true,
+        "full_column_reproduced": false,
+        "missingness_mismatch_count": 364,
+        "recomputed_missing_count": 47,
+        "stored_missing_count": 411
+      }
+    },
+    "rows": 759,
+    "stored_feature_columns": [
+      "home_elo",
+      "away_elo",
+      "home_form_last3",
+      "away_form_last3"
+    ]
+  },
+  "local_raw_source_files": {
+    "archived_fixtures": [],
+    "football-data-co-uk": [
+      "premier-league_2223.csv",
+      "premier-league_2324.csv",
+      "testleague_2223.csv"
+    ],
+    "openfootball": [
+      "openfootball_premier-league_202223.csv",
+      "unresolved_event_times_openfootball_premier-league_202223.csv"
+    ],
+    "sofascore_backfill": []
+  },
+  "source_audit_findings": [
+    "football-data.co.uk canonical rows have snapshot hashes but zero source availability, provider publication, first-observed, or snapshot-availability timestamps.",
+    "The OpenFootball 2022-23 exact GitHub snapshot was available at 2025-03-27T19:52:42Z, after the raw fixture date range 2022-08-05 through 2023-05-28; no exact UTC event times are retained for these rows.",
+    "OpenFootball 2023-24 rows in all_sources_combined.csv have no availability timestamp or snapshot identity.",
+    "The market feature dataset contains no source-record IDs/revisions or feature-level availability fields; market match IDs do not exactly join to canonical source match IDs.",
+    "SofaScore scraper captures current response content without source-availability timestamps; its local backfill directory is empty.",
+    "The generic odds collector stores no timestamped observations; the local odds_timeseries.csv contains zero rows."
+  ],
+  "source_file_sha256": {
+    "data/processed/all_sources_combined.csv": "31fdcd38cbf0752d799c6bbfee432c2c91f31a209819a585a0bcb1536b7de271",
+    "data/processed/features_batch.parquet": "845c578d6e85ea62cb1212d2a45352d1b0f9cd9253e0a7f80ea7f5ad20f1b531",
+    "data/processed/legacy_features.parquet": "3e926d51e5b038be55baf2ea5d0023e2d03cde5967fed80fcd05b307aca10b44",
+    "data/processed/market_datasets/market_1_ou_25/features.parquet": "0b34590d867a1e140e9afd764ef20da2a84fa816d90acbae6a86556935e71266",
+    "data/processed/matches_canonical.csv": "eca351b8cbd2ced5cfd693d71a16ccc8d7ca52594929ff4eff922d5603fe5c3c",
+    "data/processed/odds_timeseries.csv": "13a11c4a592100b295eb7d97328762ea7f114ecf3b14284368e0721847d1fedd",
+    "data/processed/openfootball_premier-league_202324.csv": "0543934aee84006cc5396d7658b5ad2947696d27293aa3e2e4242089da30215f",
+    "data/processed/retrospective_research_dataset_fdco_expanded.parquet": "2bc3783c894fe410b7cabd0539f57d8b229cba3713acf755ab849e189427efdc",
+    "data/raw/football-data-co-uk/premier-league_2223.csv": "8442792d3b614c94ea3cf381bd2736805889cc1713169035368fff19c3d02380",
+    "data/raw/football-data-co-uk/premier-league_2324.csv": "b2e057b0ed959f198b0f63d2391c01239f3608e6de5db68edab3f88e04d07ff3",
+    "data/raw/openfootball/openfootball_premier-league_202223.csv": "c8fda9eb421d5424fe67d0df1240cae02a1459e0d769a6ec52efe9a8486dd97a"
+  },
+  "source_snapshots_by_source_and_season": [
+    {
+      "availability_timestamps": [],
+      "commit_shas": [],
+      "event_time_non_null": 380,
+      "first_observed_at_non_null": 0,
+      "raw_event_date_range": [
+        null,
+        null
+      ],
+      "rows": 380,
+      "season": "2223",
+      "snapshot_available_at_non_null": 0,
+      "snapshot_ids": [
+        "fdco:premier-league_2223.csv:sha256:8442792d3b614c94ea3cf381bd2736805889cc1713169035368fff19c3d02380"
+      ],
+      "source": "football-data.co.uk",
+      "source_available_ts_non_null": 0,
+      "source_published_ts_non_null": 0
+    },
+    {
+      "availability_timestamps": [],
+      "commit_shas": [],
+      "event_time_non_null": 380,
+      "first_observed_at_non_null": 0,
+      "raw_event_date_range": [
+        null,
+        null
+      ],
+      "rows": 380,
+      "season": "2324",
+      "snapshot_available_at_non_null": 0,
+      "snapshot_ids": [
+        "fdco:premier-league_2324.csv:sha256:b2e057b0ed959f198b0f63d2391c01239f3608e6de5db68edab3f88e04d07ff3"
+      ],
+      "source": "football-data.co.uk",
+      "source_available_ts_non_null": 0,
+      "source_published_ts_non_null": 0
+    },
+    {
+      "availability_timestamps": [
+        "2025-03-27T19:52:42+00:00"
+      ],
+      "commit_shas": [
+        "74f91dec7bc4c1ff3cd9f69efd756628498c5b1d"
+      ],
+      "event_time_non_null": 0,
+      "first_observed_at_non_null": 0,
+      "raw_event_date_range": [
+        "2022-08-05",
+        "2023-05-28"
+      ],
+      "rows": 380,
+      "season": "2223",
+      "snapshot_available_at_non_null": 380,
+      "snapshot_ids": [
+        "github:openfootball/football.json:2022-23/en.1.json@74f91dec7bc4c1ff3cd9f69efd756628498c5b1d"
+      ],
+      "source": "openfootball",
+      "source_available_ts_non_null": 380,
+      "source_published_ts_non_null": 0
+    },
+    {
+      "availability_timestamps": [],
+      "commit_shas": [],
+      "event_time_non_null": 380,
+      "first_observed_at_non_null": 0,
+      "raw_event_date_range": [
+        null,
+        null
+      ],
+      "rows": 380,
+      "season": "2324",
+      "snapshot_available_at_non_null": 0,
+      "snapshot_ids": [],
+      "source": "openfootball",
+      "source_available_ts_non_null": 0,
+      "source_published_ts_non_null": 0
+    }
+  ],
+  "strict_dataset_generated": false,
+  "strict_generation_blocker": "No selected feature has verified historical source availability and complete feature-to-source-record traceability at the prediction cutoff.",
+  "strict_model_benchmark_generated": false,
+  "strict_pre_match_eligible_feature_count": 0
+}

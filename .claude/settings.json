@@ -1,7 +1,34 @@
 {
   "permissions": {
     "allow": [
-      "Bash(python -m src.linking.match_linker --input data/processed/matches_canonical.csv --out data/processed/matches_linked.parquet)"
+      "Bash(python -m src.linking.match_linker --input data/processed/matches_canonical.csv --out data/processed/matches_linked.parquet)",
+      "Bash(python3)",
+      "Bash(python3 -c \"import pyarrow; print\\('PyArrow version:', pyarrow.__version__\\)\")",
+      "Bash(python3 -c \"import pyarrow; print\\(pyarrow.__version__\\)\")",
+      "Bash(python3 -m pip install pyarrow)",
+      "Bash(python -m src.linking.match_linker --input data/processed/all_sources_combined.csv --out data/processed/matches_linked.parquet)",
+      "Bash(python -c \"import pandas as pd; print\\(pd.__version__\\)\")",
+      "Bash(python -c \"import sqlalchemy; print\\(sqlalchemy.__version__\\)\")",
+      "Bash(python -c \"import sys; print\\(sys.executable\\)\")",
+      "Bash(/c/Python314/python -c \"import sys; sys.path.insert\\(0, '.'\\); from src.features.feature_builder import build_features; from pathlib import Path; build_features\\(Path\\('data/processed/matched_matches_for_features.csv'\\), Path\\('data/processed/retrospective_research_features.parquet'\\), prediction_cutoff=None, prediction_cutoffs=None\\); print\\('Done!'\\)\")",
+      "Bash(/c/Python314/python -m pytest tests/test_fixture_producer.py -v --basetemp=.pytest_tmp)",
+      "Bash(/c/Python314/python -m pytest tests/ -v --basetemp=.pytest_tmp -x)",
+      "Bash(/c/Python314/python -m pytest tests/ -v --basetemp=.pytest_tmp)",
+      "Bash(python -m src.models.train_baseline --training-data data/processed/retrospective_research_dataset.parquet --out models --register-model --database-url sqlite:///data/sports.db --model-id 11111111-1111-1111-1111-111111111111 --model-version v1.0.0 --feature-version v1.0.0)",
+      "Bash(python -m src.models.train_baseline --legacy-exploratory --features data/processed/legacy_features.parquet --labels data/processed/legacy_labels.csv --out models/legacy_baseline)",
+      "Bash(python -m src.models.train_baseline --features data/processed/legacy_features.parquet --labels data/processed/legacy_labels.csv --legacy-exploratory --out models/legacy_baseline)",
+      "Bash(pip3 install *)",
+      "Bash(python3 -c \"import sys; print\\(sys.executable\\); import xgboost; print\\(xgboost.__version__\\)\")",
+      "Bash(C:\\\\Users\\\\HomePC\\\\AppData\\\\Local\\\\Microsoft\\\\WindowsApps\\\\PythonSoftwareFoundation.Python.3.11_qbz5n2kfra8p0\\\\python.exe -m pip install xgboost)",
+      "Bash(C:\\\\Python314\\\\python.exe -m pip install xgboost)",
+      "PowerShell(C:\\\\Python314\\\\python.exe -m pip install xgboost)",
+      "Bash(python -m src.models.train_baseline --legacy-exploratory --features data/processed/legacy_features.parquet --labels data/processed/legacy_labels.csv --out-dir models/legacy_baseline)",
+      "Bash(python -m src.models.train_baseline --help)",
+      "Bash(python src/features/build_fdco_features.py --input data/processed/retrospective_research_dataset_fdco.parquet --output data/processed/retrospective_research_dataset_enriched.parquet)",
+      "Bash(python src/features/build_focused_features.py --input data/processed/retrospective_research_dataset_fdco.parquet --output data/processed/retrospective_research_dataset_features.parquet --evaluate)",
+      "Bash(python src/features/build_focused_features.py --input data/processed/retrospective_research_dataset_fdco.parquet --output data/processed/retrospective_research_dataset_features.parquet)",
+      "Bash(python src/features/build_focused_features.py --evaluate)",
+      "Bash(python -m src.features.build_focused_features --evaluate)"
     ]
   }
 }

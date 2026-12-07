@@ -35,6 +35,11 @@ def test_orm_metadata_covers_all_migrated_domain_tables():
         "active_model",
         "prediction",
         "result_observation",
+        "source_registry_entry",
+        "capture_run",
+        "prediction_attempt",
+        "prediction_settlement",
+        "model_promotion_decision",
     }
 
 

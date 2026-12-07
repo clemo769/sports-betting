@@ -19,17 +19,19 @@ from sqlalchemy.orm import Session
 from src.db.as_of import AsOfSelectionRepository, AsOfSelectionService
 from src.db.ingestion import (
     activate_model_version,
+    persist_market_definition,
     persist_model_evaluation,
     persist_model_version,
     persist_prediction_batch,
-    persist_training_run,
     persist_training_run,
 )
 from src.db.models import (
     ActiveModel,
     FeatureSet,
     Match,
+    MarketDefinition as StoredMarketDefinition,
     ModelEvaluation,
+    ModelFamily,
     ModelVersion,
     Prediction,
     ResultObservation,
@@ -48,13 +50,20 @@ from src.models.training_configuration import (
     TRAINING_CONFIGURATION_VERSION,
     TrainingConfiguration,
 )
+from src.models import train_baseline
+from src.market_identity import MarketDefinition
 from src.normalization.team_aliases import team_identity_evidence
 from src.source_evidence import build_source_row_evidence
 from src.temporal import PredictionMode
 
 
 TEST_DATABASE_NAME = "sports_predictions_test"
-EXPECTED_MIGRATION_HEAD = "0008_sport_market_identity"
+EXPECTED_MIGRATION_HEAD = "0010_prediction_lifecycle"
+MARKET_DEFINITION = MarketDefinition(
+    sport_code="football",
+    market_code="OVER_UNDER_GOALS",
+    variant_parameters={"line": 2.5, "period": "FULL_TIME"},
+)
 
 
 def _assert_test_database(session: Session) -> None:
@@ -87,7 +96,12 @@ def _training_lineage_values(
         hyperparameters={"seed": 13, "nthread": 1},
         random_seed=13,
         feature_names=("home_elo", "away_elo", "home_form_last3", "away_form_last3"),
-        target_definition={"market": "O/U_2.5", "rule": "total_goals > 2"},
+        target_definition={
+            "market": "market_1_ou_25",
+            "label_market": "O/U_2.5",
+            "class_order": ["under", "over"],
+            "market_identity_sha256": MARKET_DEFINITION.identity_sha256,
+        },
         preprocessing={"missing_value_strategy": "replace with zero"},
         split_policy={
             "method": "chronological",
@@ -103,6 +117,7 @@ def _training_lineage_values(
             "feature_versions": [feature_version],
             "schema_versions": [schema_version],
             "feature_generation_versions": [feature_generation_version],
+            "market_identity_sha256": MARKET_DEFINITION.identity_sha256,
         },
         code_revision=code_revision,
         runtime_versions=runtime_versions,
@@ -124,6 +139,11 @@ def _training_lineage_values(
         "example_count": 1,
         "prediction_mode": "STRICT_PRE_MATCH",
         "label_market": "O/U_2.5",
+        "market_key": "market_1_ou_25",
+        "class_order": ["under", "over"],
+        "sport_code": MARKET_DEFINITION.sport_code,
+        "market_identity_sha256": MARKET_DEFINITION.identity_sha256,
+        "market_definition": MARKET_DEFINITION.canonical_identity(),
         "feature_versions": [feature_version],
         "schema_versions": [schema_version],
         "feature_generation_versions": [feature_generation_version],
@@ -369,6 +389,7 @@ def _cleanup_rows(
     prediction_ids=(),
     model_ids=(),
     training_run_ids=(),
+    market_identity_ids=(),
 ):
     with Session(engine) as session:
         with session.begin():
@@ -394,6 +415,9 @@ def _cleanup_rows(
                         ModelVersion.model_id == model_id,
                         ModelVersion.model_version == model_version,
                     ))
+                session.execute(delete(ModelFamily).where(
+                    ModelFamily.model_id.in_([model_id for model_id, _ in model_ids])
+                ))
             if training_run_ids:
                 session.execute(delete(TrainingRun).where(
                     TrainingRun.training_run_id.in_(training_run_ids)
@@ -408,6 +432,10 @@ def _cleanup_rows(
                 ))
             if match_ids:
                 session.execute(delete(Match).where(Match.match_id.in_(match_ids)))
+            if market_identity_ids:
+                session.execute(delete(StoredMarketDefinition).where(
+                    StoredMarketDefinition.identity_sha256.in_(market_identity_ids)
+                ))
 
 
 def test_postgres_repository_reconstructs_cutoff_state_and_preserves_evidence(postgres_test_engine):
@@ -786,6 +814,8 @@ def test_postgres_feature_builder_uses_database_asof_history(postgres_test_engin
     retrospective_feature_set_id, retrospective_prediction_id = uuid4(), uuid4()
     model_id, model_version = uuid4(), "integration-v1"
     training_run_id = uuid4()
+    market_created = False
+    market_committed = False
     _seed_rows(postgres_test_engine, [target, *historical_matches], sources, observations)
     try:
         first = build_as_of_features_from_database(
@@ -923,6 +953,8 @@ def test_postgres_feature_builder_uses_database_asof_history(postgres_test_engin
             with session.begin():
                 _assert_test_database(session)
                 now = datetime.now(timezone.utc)
+                market_created = session.get(StoredMarketDefinition, MARKET_DEFINITION.identity_sha256) is None
+                persist_market_definition(session, MARKET_DEFINITION)
                 persist_training_run(
                     session,
                     training_run_id=training_run_id,
@@ -931,6 +963,7 @@ def test_postgres_feature_builder_uses_database_asof_history(postgres_test_engin
                     configuration_sha256=configuration_reference["configuration_sha256"],
                     started_at=now - timedelta(minutes=5),
                     finished_at=now - timedelta(minutes=1),
+                    market_identity_sha256=MARKET_DEFINITION.identity_sha256,
                 )
                 feature_set, _, prediction = persist_prediction_batch(
                     session,
@@ -952,6 +985,7 @@ def test_postgres_feature_builder_uses_database_asof_history(postgres_test_engin
                 assert prediction.prediction_mode == "STRICT_PRE_MATCH"
                 assert retrospective_feature_set.prediction_mode == "RETROSPECTIVE_RESEARCH"
                 assert retrospective_prediction.prediction_mode == "RETROSPECTIVE_RESEARCH"
+        market_committed = True
 
         with Session(postgres_test_engine) as session:
             _assert_test_database(session)
@@ -976,6 +1010,7 @@ def test_postgres_feature_builder_uses_database_asof_history(postgres_test_engin
             prediction_ids=[prediction_id, retrospective_prediction_id],
             model_ids=[(model_id, model_version)],
             training_run_ids=[training_run_id],
+            market_identity_ids=[MARKET_DEFINITION.identity_sha256] if market_created and market_committed else [],
         )
 
 
@@ -1078,13 +1113,18 @@ def test_postgres_persists_model_evaluation_and_active_version_lineage(
     evaluation_data_reference = {
         "dataset_sha256": evaluation_sha256,
         "training_dataset_sha256": dataset_sha256,
+        "market_identity_sha256": MARKET_DEFINITION.identity_sha256,
         "match_ids": [str(uuid4())],
     }
     now = datetime.now(timezone.utc)
+    market_created = False
+    market_committed = False
     try:
         with Session(postgres_test_engine) as session:
             with session.begin():
                 _assert_test_database(session)
+                market_created = session.get(StoredMarketDefinition, MARKET_DEFINITION.identity_sha256) is None
+                persist_market_definition(session, MARKET_DEFINITION)
                 persist_training_run(
                     session,
                     training_run_id=training_run_id,
@@ -1093,6 +1133,7 @@ def test_postgres_persists_model_evaluation_and_active_version_lineage(
                     configuration_sha256=configuration_reference["configuration_sha256"],
                     started_at=now - timedelta(minutes=10),
                     finished_at=now - timedelta(minutes=5),
+                    market_identity_sha256=MARKET_DEFINITION.identity_sha256,
                 )
                 model = persist_model_version(
                     session,
@@ -1106,6 +1147,7 @@ def test_postgres_persists_model_evaluation_and_active_version_lineage(
                     configuration_reference=configuration_reference,
                     artifact_content_hash=artifact_sha256,
                     feature_schema_version="feature-schema-v1",
+                    market_identity_sha256=MARKET_DEFINITION.identity_sha256,
                 )
                 evaluation = persist_model_evaluation(
                     session,
@@ -1132,6 +1174,7 @@ def test_postgres_persists_model_evaluation_and_active_version_lineage(
                         "schema_version": "feature-schema-v1",
                     },
                     evaluation_status="passed",
+                    market_identity_sha256=MARKET_DEFINITION.identity_sha256,
                 )
                 active = activate_model_version(
                     session,
@@ -1145,6 +1188,7 @@ def test_postgres_persists_model_evaluation_and_active_version_lineage(
                 assert model.evaluation_status == "passed"
                 assert evaluation.artifact_content_hash == artifact_sha256
                 assert active.evaluation_id == evaluation_id
+        market_committed = True
 
         with Session(postgres_test_engine) as session:
             _assert_test_database(session)
@@ -1165,4 +1209,92 @@ def test_postgres_persists_model_evaluation_and_active_version_lineage(
                 session.execute(delete(ActiveModel).where(ActiveModel.model_id == model_id))
                 session.execute(delete(ModelEvaluation).where(ModelEvaluation.model_id == model_id))
                 session.execute(delete(ModelVersion).where(ModelVersion.model_id == model_id))
+                session.execute(delete(ModelFamily).where(ModelFamily.model_id == model_id))
                 session.execute(delete(TrainingRun).where(TrainingRun.training_run_id == training_run_id))
+                if market_created and market_committed:
+                    session.execute(delete(StoredMarketDefinition).where(
+                        StoredMarketDefinition.identity_sha256 == MARKET_DEFINITION.identity_sha256
+                    ))
+
+
+def test_postgres_training_registration_preserves_market_and_blocks_unqualified_promotion(
+    postgres_test_engine, tmp_path, monkeypatch
+):
+    model_id, training_run_id, evaluation_id = uuid4(), uuid4(), uuid4()
+    dataset_path = tmp_path / "training.parquet"
+    dataset_path.write_bytes(b"strict training dataset fixture")
+    artifact_path = tmp_path / "model.json"
+    artifact_path.write_bytes(b"strict model fixture")
+    lineage = _training_lineage_values(
+        training_run_id=training_run_id,
+        dataset_path=dataset_path,
+        artifact_path=artifact_path,
+        feature_version="elo-form-v1",
+        schema_version="feature-schema-v1",
+        feature_generation_version="integration-test",
+    )
+    paths = {lineage["dataset_uri"]: dataset_path, lineage["artifact_uri"]: artifact_path}
+    monkeypatch.setattr("src.db.ingestion.resolve_local_artifact_uri", lambda uri: paths[uri])
+    monkeypatch.setattr(train_baseline, "_local_artifact_uri", lambda path: lineage["artifact_uri"])
+    evaluation_reference = {
+        "dataset_sha256": "b" * 64,
+        "training_dataset_sha256": lineage["dataset_sha256"],
+        "market_identity_sha256": MARKET_DEFINITION.identity_sha256,
+    }
+    evaluation = {
+        "evaluation_id": evaluation_id,
+        "evaluation_dataset_sha256": "b" * 64,
+        "evaluation_data_reference": evaluation_reference,
+        "evaluation_period_start": datetime(2026, 1, 1, tzinfo=timezone.utc),
+        "evaluation_period_end": datetime(2026, 2, 1, tzinfo=timezone.utc),
+        "metrics": {"log_loss": 0.5, "brier_score": 0.2},
+        "evaluation_configuration": {
+            "final_holdout_only": True,
+            "promotion_eligibility": "not_established_missing_baseline_and_uncertainty",
+        },
+        "evaluation_status": "failed",
+    }
+    with Session(postgres_test_engine) as session:
+        _assert_test_database(session)
+        market_created = session.get(StoredMarketDefinition, MARKET_DEFINITION.identity_sha256) is None
+    registered = False
+    try:
+        train_baseline.register_model_version(
+            os.environ["TEST_DATABASE_URL"],
+            model_id=model_id,
+            model_version="v1",
+            feature_version="elo-form-v1",
+            training_run_id=training_run_id,
+            training_data_reference=lineage["training_data_reference"],
+            artifact_path=artifact_path,
+            artifact_content_hash=lineage["artifact_content_hash"],
+            feature_schema_version="feature-schema-v1",
+            configuration_reference=lineage["configuration_reference"],
+            evaluation_record=evaluation,
+        )
+        registered = True
+        with Session(postgres_test_engine) as session:
+            _assert_test_database(session)
+            model = session.get(ModelVersion, (model_id, "v1"))
+            stored_evaluation = session.get(ModelEvaluation, evaluation_id)
+            assert model.market_identity_sha256 == MARKET_DEFINITION.identity_sha256
+            assert stored_evaluation.market_identity_sha256 == MARKET_DEFINITION.identity_sha256
+            assert stored_evaluation.evaluation_status == "failed"
+            with pytest.raises(ValueError, match="passed"):
+                activate_model_version(
+                    session,
+                    model_id=model_id,
+                    model_version="v1",
+                    evaluation_id=evaluation_id,
+                    activated_at=datetime.now(timezone.utc),
+                    activated_by="integration-test",
+                    activation_reason="must not promote an unqualified model",
+                )
+    finally:
+        _cleanup_rows(
+            postgres_test_engine,
+            [], [], [],
+            model_ids=[(model_id, "v1")],
+            training_run_ids=[training_run_id],
+            market_identity_ids=[MARKET_DEFINITION.identity_sha256] if registered and market_created else [],
+        )

@@ -9,6 +9,8 @@ import pandas as pd
 import pytest
 
 from src.models import train_baseline
+from src.market_identity import MarketDefinition
+from src.market_contracts import REQUIRED_MARKETS
 
 
 def training_frame(count=100):
@@ -133,6 +135,63 @@ def test_test_segment_is_not_used_for_fitting_or_early_stopping(monkeypatch):
     assert metrics["log_loss"] == 0.6931471805599453
 
 
+def test_strict_multiclass_market_uses_contract_class_order_and_objective(monkeypatch, tmp_path):
+    contract = REQUIRED_MARKETS["match_result_full_time_1x2"]
+    count = 30
+    start = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    content = b"verified multiclass dataset"
+    dataset = pd.DataFrame({
+        "match_id": [str(uuid4()) for _ in range(count)],
+        "match_date_utc": [(start + timedelta(days=index)).isoformat() for index in range(count)],
+        "label_value": [index % 3 for index in range(count)],
+        "home_elo": [float(index) for index in range(count)],
+        "away_elo": [float(index + 10) for index in range(count)],
+        "home_form_last3": [float(index + 20) for index in range(count)],
+        "away_form_last3": [float(index + 30) for index in range(count)],
+        "feature_version": ["elo-form-v1"] * count,
+        "schema_version": ["feature-schema-v1"] * count,
+        "feature_generation_version": ["build-123"] * count,
+        "label_cutoff": [(start + timedelta(days=index + 1)).isoformat() for index in range(count)],
+        "training_example_sha256": [f"{index:064x}" for index in range(count)],
+        "sport_code": [contract.definition.sport_code] * count,
+        "market_identity_sha256": [contract.identity_sha256] * count,
+        "market_definition_json": [contract.definition.canonical_json] * count,
+        "market_key": ["market_2_1x2"] * count,
+        "market_class_order_json": [json.dumps(list(contract.label_classes))] * count,
+        "label_market": ["market_2_1x2"] * count,
+    })
+    captured = {}
+
+    class FakeBooster:
+        def save_model(self, path):
+            Path(path).write_bytes(b"multiclass model")
+
+    def fake_fit(_dataset, _splits, *, parameters, feature_names):
+        captured["parameters"] = parameters
+        captured["feature_names"] = feature_names
+        return FakeBooster(), 2, {
+            "log_loss": 1.0,
+            "brier_score": 0.7,
+            "roc_auc": 0.5,
+            "class_order": list(contract.label_classes),
+        }
+
+    dataset_path = tmp_path / "strict.parquet"
+    dataset_path.write_bytes(content)
+    monkeypatch.setattr(
+        train_baseline,
+        "_load_training_data",
+        lambda *args, **kwargs: (dataset, hashlib.sha256(content).hexdigest(), content),
+    )
+    monkeypatch.setattr(train_baseline, "_fit_and_evaluate", fake_fit)
+
+    report = train_baseline.train(dataset_path, None, tmp_path / "models")
+
+    assert captured["parameters"]["objective"] == "multi:softprob"
+    assert captured["parameters"]["num_class"] == 3
+    assert report["evaluation_metrics"]["class_order"] == list(contract.label_classes)
+
+
 @pytest.mark.parametrize("register_model", [False, True])
 def test_strict_train_persists_content_addressed_dataset_config_and_unique_artifact(
     monkeypatch, tmp_path, register_model
@@ -142,6 +201,11 @@ def test_strict_train_persists_content_addressed_dataset_config_and_unique_artif
     features_path.write_bytes(source_bytes)
     count = 20
     start = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    market_definition = MarketDefinition(
+        sport_code="football",
+        market_code="OVER_UNDER_GOALS",
+        variant_parameters={"line": 2.5, "period": "FULL_TIME"},
+    )
     dataset = pd.DataFrame({
         "match_id": [str(uuid4()) for _ in range(count)],
         "match_date_utc": [(start + timedelta(days=index)).isoformat() for index in range(count)],
@@ -155,6 +219,9 @@ def test_strict_train_persists_content_addressed_dataset_config_and_unique_artif
         "feature_generation_version": ["build-123"] * count,
         "label_cutoff": [(start + timedelta(days=index + 1)).isoformat() for index in range(count)],
         "training_example_sha256": [f"{index:064x}" for index in range(count)],
+        "sport_code": [market_definition.sport_code] * count,
+        "market_identity_sha256": [market_definition.identity_sha256] * count,
+        "market_definition_json": [market_definition.canonical_json] * count,
     })
 
     class FakeBooster:
@@ -226,7 +293,13 @@ def test_strict_train_persists_content_addressed_dataset_config_and_unique_artif
     assert configuration["code_revision"]["git_commit"] == "abc123"
     if register_model:
         assert len(registrations) == 1
-        assert registrations[0]["evaluation_record"]["evaluation_status"] == "passed"
+        assert registrations[0]["evaluation_record"]["evaluation_status"] == "failed"
+        assert registrations[0]["evaluation_record"]["evaluation_configuration"]["promotion_eligibility"] == (
+            "not_established_missing_baseline_and_uncertainty"
+        )
+        assert registrations[0]["training_data_reference"]["market_identity_sha256"] == market_definition.identity_sha256
+        assert registrations[0]["evaluation_record"]["evaluation_data_reference"]["market_identity_sha256"] == market_definition.identity_sha256
+        assert configuration["feature_contracts"]["market_identity_sha256"] == market_definition.identity_sha256
         assert registrations[0]["evaluation_record"]["evaluation_dataset_sha256"] == run["evaluation_dataset_sha256"]
     else:
         assert not registrations

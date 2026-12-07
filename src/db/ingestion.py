@@ -12,6 +12,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from src.db.as_of import AsOfSelectionService
 from src.db.models import (
     ActiveModel,
     FeatureSet,
@@ -299,9 +300,7 @@ def _validate_complete_source_reference(
         if source_record is None:
             raise ValueError(f"source_record_id {source_record_id} does not exist")
         expected_available_at = item["_available_at"]
-        actual_available_at = source_record.source_available_ts
-        if actual_available_at is not None:
-            actual_available_at = validate_timezone_aware_utc(actual_available_at, "source_available_ts")
+        actual_available_at, _, _ = AsOfSelectionService.source_record_availability(source_record)
         if actual_available_at != expected_available_at:
             raise ValueError(f"source_record_id {source_record_id} availability differs from feature evidence")
         if item["availability_status"] == "unknown":
@@ -321,7 +320,8 @@ def _validate_complete_source_reference(
             reference = decoded_reference if is_evidence_dict(decoded_reference) else {}
             if reference.get("source_snapshot_id") != item["snapshot_id"]:
                 raise ValueError(f"source_record_id {source_record_id} snapshot ID differs from feature evidence")
-            if reference.get("source_snapshot_sha256") != item.get("snapshot_sha256"):
+            reference_sha256 = reference.get("source_snapshot_sha256") or reference.get("snapshot_sha256")
+            if reference_sha256 != item.get("snapshot_sha256"):
                 raise ValueError(f"source_record_id {source_record_id} snapshot hash differs from feature evidence")
             if item.get("snapshot_row_identity"):
                 stored_identity = persisted_snapshot_row_id(
@@ -407,6 +407,21 @@ def _validate_source_availability(
         source_record = session.get(SourceRecord, source_record_uuid)
         if source_record is None:
             raise ValueError(f"source_record_id {source_record_id} does not exist")
+        if prediction_mode is not None:
+            resolved_at, _, _ = AsOfSelectionService.source_record_availability(source_record)
+            if resolved_at is None:
+                if (
+                    prediction_mode is PredictionMode.RETROSPECTIVE_RESEARCH
+                    and evidence_by_id.get(source_record_id, {}).get("availability_status") == "unknown"
+                ):
+                    continue
+                raise ValueError(
+                    f"source_record_id {source_record_id} has unverified or conflicting availability"
+                )
+            if source_record.source_available_ts is None or resolved_at != source_record.source_available_ts:
+                raise ValueError(
+                    f"source_record_id {source_record_id} has unverified or conflicting availability"
+                )
         if source_record.source_available_ts is None:
             if (
                 prediction_mode is PredictionMode.RETROSPECTIVE_RESEARCH
@@ -694,7 +709,11 @@ def persist_model_version(
         if (
             training_data_reference.get("training_contract_version") != "asof-training-v1"
             or training_data_reference.get("prediction_mode") != PredictionMode.STRICT_PRE_MATCH.value
-            or training_data_reference.get("label_market") != "O/U_2.5"
+            or not isinstance(training_data_reference.get("label_market"), str)
+            or not training_data_reference.get("label_market")
+            or not isinstance(training_data_reference.get("market_key"), str)
+            or not isinstance(training_data_reference.get("class_order"), list)
+            or len(training_data_reference.get("class_order", [])) < 2
             or training_data_reference.get("feature_versions") != [feature_version]
             or training_data_reference.get("schema_versions") != [feature_schema_version]
             or training_data_reference.get("market_identity_sha256") != market_identity_sha256
@@ -1669,8 +1688,13 @@ def persist_linked_records(
 
         home_goals = _goal_value(row.get("home_goals"))
         away_goals = _goal_value(row.get("away_goals"))
+        # Extract FDCO stats if present (for football-data.co.uk source)
+        fdco_stats = row.get("fdco_stats")
         if linked_match_id is not None and home_goals is not None and away_goals is not None:
             result_data: dict[str, Any] = {"home_goals": home_goals, "away_goals": away_goals}
+            if fdco_stats and isinstance(fdco_stats, dict):
+                # Include all 8 FDCO statistics categories with provenance
+                result_data["fdco_stats"] = fdco_stats
             if event_at is not None and batch_time < event_at:
                 raise ValueError(f"result observation for {source}:{source_id} was ingested before source_event_ts")
             finality = derive_provider_result_finality(

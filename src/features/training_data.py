@@ -24,6 +24,11 @@ from src.market_identity import (
     normalize_sport_code,
     require_sport_pipeline,
 )
+from src.market_contracts import (
+    MarketContractError,
+    get_market_contract,
+    get_market_contract_by_identity,
+)
 from src.source_evidence import is_evidence_dict, is_evidence_list
 from src.temporal import PredictionMode
 
@@ -48,6 +53,8 @@ TRAINING_COLUMNS = {
     "result_observation_ids_json",
     "source_data_reference_json",
     "label_market",
+    "market_key",
+    "market_class_order_json",
     "label_value",
     "label_cutoff",
     "label_evidence_json",
@@ -109,6 +116,21 @@ def _feature_values(row: Any) -> dict[str, float | None]:
     return values
 
 
+def _market_result_values(result_data: Mapping[str, Any]) -> dict[str, Any]:
+    values = dict(result_data)
+    stats = result_data.get("fdco_stats")
+    if isinstance(stats, Mapping):
+        for source_key, target_key in {
+            "hc": "home_corners", "ac": "away_corners",
+            "hy": "home_yellows", "ay": "away_yellows",
+            "hr": "home_reds", "ar": "away_reds",
+            "hthg": "half_time_home_goals", "htag": "half_time_away_goals",
+        }.items():
+            if stats.get(source_key) is not None:
+                values[target_key] = stats[source_key]
+    return values
+
+
 def _feature_selection_identity(reference: dict[str, Any], match_id: str) -> dict[str, Any]:
     return {
         "match_id": match_id,
@@ -165,6 +187,8 @@ def build_as_of_training_dataset(
     feature_version: str,
     schema_version: str,
     feature_generation_version: str,
+    market_key: str = "market_1_ou_25",
+    handicap_line: float | None = None,
 ) -> pd.DataFrame:
     """Build strict pre-match features with independently selected eligible labels."""
     label_cutoff_utc = _timestamp(label_cutoff, "label_cutoff")
@@ -175,11 +199,17 @@ def build_as_of_training_dataset(
     if len(sport_codes) != 1:
         raise ValueError("training dataset cannot mix sports")
     sport_code = require_sport_pipeline(next(iter(sport_codes)), {"football"})
-    market_definition = MarketDefinition(
-        sport_code=sport_code,
-        market_code="OVER_UNDER_GOALS",
-        variant_parameters={"line": Decimal("2.5"), "period": "FULL_TIME"},
-    )
+    persisted_market_key = market_key
+    contract_key = market_key
+    if market_key == "market_5_ah":
+        if handicap_line is None:
+            raise ValueError("strict Asian Handicap training requires an explicit handicap_line")
+        persisted_market_key = f"market_5_ah@{Decimal(str(handicap_line)).normalize()}"
+    market_contract = get_market_contract(contract_key, handicap_line=handicap_line)
+    market_definition = market_contract.definition
+    if market_definition.sport_code != sport_code:
+        raise ValueError("market contract sport does not match training targets")
+    label_market = LABEL_MARKET if market_key == "market_1_ou_25" else persisted_market_key
     features = build_as_of_features(
         targets,
         as_of_selector=as_of_selector,
@@ -233,6 +263,7 @@ def build_as_of_training_dataset(
         }
         label_observations: list[dict[str, Any]] = []
         scores: set[tuple[int, int]] = set()
+        result_outcomes: set[str] = set()
         for observation in observations:
             if observation.source_record_id is None:
                 raise ValueError(f"target label observation {observation.result_observation_id} has no source record")
@@ -262,7 +293,14 @@ def build_as_of_training_dataset(
                 raise ValueError(f"target label observation {observation.result_observation_id} has invalid score") from None
             if home_goals < 0 or away_goals < 0:
                 raise ValueError(f"target label observation {observation.result_observation_id} has negative score")
+            try:
+                market_outcome = market_contract.result_outcome(
+                    _market_result_values(observation.result_data)
+                )
+            except MarketContractError:
+                continue
             scores.add((home_goals, away_goals))
+            result_outcomes.add(market_outcome)
             label_observations.append({
                 "result_observation_id": str(observation.result_observation_id),
                 "source_record_id": str(source.source_record_id),
@@ -290,15 +328,19 @@ def build_as_of_training_dataset(
                     "revision_evidence": source.revision_evidence,
                 },
             })
-        if len(scores) != 1:
-            raise ValueError(f"target label observations conflict for match {match_id}")
+        if not result_outcomes:
+            raise ValueError(f"target label observations lack required fields for market {market_key} on match {match_id}")
+        if len(scores) != 1 or len(result_outcomes) != 1:
+            raise ValueError(f"target label observations conflict for market {market_key} on match {match_id}")
 
-        home_goals, away_goals = next(iter(scores))
-        label_value = int(home_goals + away_goals > 2)
+        label_outcome = next(iter(result_outcomes))
+        label_value = market_contract.encode_outcome(label_outcome)
         label_observations.sort(key=lambda item: item["result_observation_id"])
         label_evidence: dict[str, Any] = {
             "schema_version": LABEL_EVIDENCE_SCHEMA,
-            "market": LABEL_MARKET,
+            "market": label_market,
+            "market_key": persisted_market_key,
+            "class_order": list(market_contract.label_classes),
             "sport_code": sport_code,
             "market_identity_sha256": market_definition.identity_sha256,
             "match_id": match_id,
@@ -329,7 +371,9 @@ def build_as_of_training_dataset(
             "sport_code": sport_code,
             "market_identity_sha256": market_definition.identity_sha256,
             "market_definition_json": market_definition.canonical_json,
-            "label_market": LABEL_MARKET,
+            "label_market": label_market,
+            "market_key": persisted_market_key,
+            "market_class_order_json": json.dumps(list(market_contract.label_classes), separators=(",", ":")),
             "label_value": label_value,
             "label_cutoff": label_cutoff_utc.isoformat(),
             "label_evidence_json": json.dumps(
@@ -373,22 +417,24 @@ def validate_training_dataset(dataset: pd.DataFrame) -> pd.DataFrame:
             raise ValueError(f"training row {match_id} has an unsupported training contract")
         if row["prediction_mode"] != PredictionMode.STRICT_PRE_MATCH.value:
             raise ValueError(f"training row {match_id} is not STRICT_PRE_MATCH")
-        if row["label_market"] != LABEL_MARKET:
-            raise ValueError(f"training row {match_id} has an unsupported label market")
+        market_key = str(row["market_key"])
+        expected_label_market = LABEL_MARKET if market_key == "market_1_ou_25" else market_key
+        if row["label_market"] != expected_label_market:
+            raise ValueError(f"training row {match_id} label market/key mismatch")
         sport_code = normalize_sport_code(row["sport_code"])
         if sport_code != str(row["sport_code"]):
             raise ValueError(f"training row {match_id} sport_code is not canonical")
         market_identity = MarketDefinition.from_canonical_identity(
             _json_object(row["market_definition_json"], "market_definition_json")
         )
-        if (
-            market_identity.sport_code != sport_code
-            or market_identity.market_code != "OVER_UNDER_GOALS"
-            or market_identity.identity_sha256 != row["market_identity_sha256"]
-        ):
+        if market_identity.sport_code != sport_code or market_identity.identity_sha256 != row["market_identity_sha256"]:
             raise ValueError(f"training row {match_id} market identity does not match its contract")
-        if isinstance(row["label_value"], bool) or int(row["label_value"]) not in {0, 1}:
-            raise ValueError(f"training row {match_id} label_value must be binary")
+        market_contract = get_market_contract_by_identity(market_identity.identity_sha256)
+        class_order = _json_array(row["market_class_order_json"], "market_class_order_json")
+        if class_order != list(market_contract.label_classes):
+            raise ValueError(f"training row {match_id} class order does not match market contract")
+        if isinstance(row["label_value"], bool) or int(row["label_value"]) not in range(len(class_order)):
+            raise ValueError(f"training row {match_id} label_value is outside the market class order")
 
         cutoff = _timestamp(row["prediction_cutoff"], "prediction_cutoff")
         event_time = _timestamp(row["scheduled_event_time"], "scheduled_event_time")
@@ -530,7 +576,12 @@ def validate_training_dataset(dataset: pd.DataFrame) -> pd.DataFrame:
         label_evidence = _json_object(row["label_evidence_json"], "label_evidence_json")
         if label_evidence.get("schema_version") != LABEL_EVIDENCE_SCHEMA:
             raise ValueError(f"training row {match_id} has unsupported label evidence")
-        if label_evidence.get("match_id") != match_id or label_evidence.get("market") != LABEL_MARKET:
+        if (
+            label_evidence.get("match_id") != match_id
+            or label_evidence.get("market") != expected_label_market
+            or label_evidence.get("market_key") != market_key
+            or label_evidence.get("class_order") != list(market_contract.label_classes)
+        ):
             raise ValueError(f"training row {match_id} label evidence identity mismatch")
         if (
             label_evidence.get("sport_code") != sport_code
@@ -574,6 +625,7 @@ def validate_training_dataset(dataset: pd.DataFrame) -> pd.DataFrame:
         observed_ids: list[str] = []
         source_record_ids: list[str] = []
         scores: set[tuple[int, int]] = set()
+        market_outcomes: set[str] = set()
         for item in observations:
             if not is_evidence_dict(item):
                 raise ValueError(f"training row {match_id} has malformed result evidence")
@@ -662,12 +714,16 @@ def validate_training_dataset(dataset: pd.DataFrame) -> pd.DataFrame:
             if available_at < event_time:
                 raise ValueError(f"training row {match_id} label source predates the target event")
             scores.add((home_goals, away_goals))
-        if len(observed_ids) != len(set(observed_ids)) or len(scores) != 1:
+            try:
+                market_outcomes.add(market_contract.result_outcome(_market_result_values(result_data)))
+            except MarketContractError:
+                raise ValueError(f"training row {match_id} lacks required target fields for market {market_key}") from None
+        if len(observed_ids) != len(set(observed_ids)) or len(scores) != 1 or len(market_outcomes) != 1:
             raise ValueError(f"training row {match_id} has duplicate or conflicting label evidence")
         if set(source_record_ids) != set(item["source_record_id"] for item in observations):
             raise ValueError(f"training row {match_id} label source evidence does not correspond")
-        home_goals, away_goals = next(iter(scores))
-        if int(row["label_value"]) != int(home_goals + away_goals > 2):
+        expected_label = market_contract.encode_outcome(next(iter(market_outcomes)))
+        if int(row["label_value"]) != expected_label:
             raise ValueError(f"training row {match_id} label does not match its result evidence")
 
         feature_values = _feature_values(row)

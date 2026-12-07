@@ -325,6 +325,29 @@ def test_source_available_exactly_at_cutoff_is_selected():
     assert result.selected_source_records[0].availability_status == "verified"
 
 
+def test_legacy_openfootball_commit_timestamp_is_not_strict_availability():
+    target = make_match(event_time=TARGET_EVENT, status="scheduled")
+    historical = make_match()
+    record = make_source_record(historical, source="openfootball", basis="snapshot")
+    reference = json.loads(record.raw_reference)
+    reference["source_repository"] = "openfootball/football.json"
+    reference["source_commit_sha"] = record.source_available_ref
+    record.raw_reference = json.dumps(reference)
+
+    strict = select(target, [(record, historical)])
+    retrospective = select(
+        target, [(record, historical)], mode=PredictionMode.RETROSPECTIVE_RESEARCH
+    )
+
+    assert any(
+        item.record_id == record.source_record_id
+        and item.reason == "unknown_source_availability"
+        for item in strict.excluded_source_records
+    )
+    assert all(item.source_record_id != record.source_record_id for item in strict.selected_source_records)
+    assert retrospective.selected_source_records[0].availability_status == "unknown"
+
+
 def test_same_legacy_source_id_across_snapshots_remains_independent_evidence():
     target = make_match(event_time=TARGET_EVENT, status="scheduled")
     historical = make_match()
@@ -619,6 +642,25 @@ def test_snapshot_with_mismatched_commit_reference_is_excluded_with_issue():
         "source_snapshot_sha256": SNAPSHOT_SHA,
         "source_commit_sha": "expected-commit-sha",
     })
+
+    result = select(target, [(record, historical)])
+
+    assert not result.selected_source_records
+    assert result.excluded_source_records[0].reason == "invalid_availability_evidence"
+    assert any(issue.code == "invalid_availability_evidence" for issue in result.unresolved_issues)
+
+
+def test_snapshot_claim_cannot_override_unknown_source_row_availability():
+    target = make_match(event_time=TARGET_EVENT, status="scheduled")
+    historical = make_match()
+    record = make_source_record(historical, basis="snapshot", source_available_ref="commit-sha")
+    reference = json.loads(record.raw_reference)
+    reference["source_row_evidence"]["availability"] = {
+        "status": "unknown",
+        "basis": None,
+        "available_at": None,
+    }
+    record.raw_reference = json.dumps(reference, sort_keys=True)
 
     result = select(target, [(record, historical)])
 

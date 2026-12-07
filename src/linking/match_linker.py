@@ -21,7 +21,7 @@ def canonical_team_name(name: str | None) -> str | None:
 
 
 def canonical_key_components(
-    row: pd.Series[Any],
+    row: Any,
 ) -> tuple[Any, Any, str, str, pd.Timestamp | None, str, str]:
     league = row.get("league") or ""
     season = row.get("season") or ""
@@ -44,7 +44,7 @@ def canonical_key_components(
 def link_matches(matches_df: pd.DataFrame) -> pd.DataFrame:
     df = matches_df.copy()
     if "match_date_utc" in df.columns:
-        df["match_date_utc"] = pd.to_datetime(df["match_date_utc"], errors="coerce")
+        df["match_date_utc"] = pd.to_datetime(df["match_date_utc"], errors="coerce", format="mixed", utc=True)
 
     comps = df.apply(canonical_key_components, axis=1)
     comps_df = pd.DataFrame(comps.tolist(), columns=["league_k", "season_k", "home_k", "away_k", "dt_parsed", "dt_iso", "date_only"])
@@ -116,7 +116,9 @@ def link_matches(matches_df: pd.DataFrame) -> pd.DataFrame:
                 & (df['away_k'] == row['away_k']),
                 :,
             ]
-            distinct_times = team_candidates['dt_iso'].nunique()
+            # Only count non-null, non-empty distinct times
+            valid_times = team_candidates['dt_iso'].replace('', pd.NA).dropna()
+            distinct_times = valid_times.nunique()
             if distinct_times > 1:
                 # conflicting times across sources -> do not assume match
                 out = dict(row)
@@ -185,7 +187,7 @@ def link_matches(matches_df: pd.DataFrame) -> pd.DataFrame:
                 continue
             elif len(team_candidates) > 1:
                 # if all candidates share the same exact datetime, treat as date_fallback; else ambiguous
-                unique_times = team_candidates['dt_iso'].nunique()
+                unique_times = team_candidates['dt_iso'].replace('', pd.NA).dropna().nunique()
                 if unique_times == 1:
                     cand = team_candidates.iloc[0]
                     canon_id = uuid.uuid5(uuid.NAMESPACE_URL, f"{cand['primary_key']}").hex
@@ -263,7 +265,7 @@ def link_matches(matches_df: pd.DataFrame) -> pd.DataFrame:
 def cli(in_path: Path | Iterable[Path], out_path: Path) -> None:
     input_paths = [in_path] if isinstance(in_path, Path) else in_path
     frames = [
-        pd.read_csv(path, parse_dates=["match_date_utc"]) if path.suffix == ".csv" else pd.read_parquet(path)
+        pd.read_csv(path) if path.suffix == ".csv" else pd.read_parquet(path)
         for path in input_paths
     ]
     df = pd.concat(frames, ignore_index=True)

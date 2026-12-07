@@ -1,0 +1,168 @@
+{
+  "benchmark_version": "market-benchmark-v1",
+  "class_labels": {
+    "0": "negative",
+    "1": "positive"
+  },
+  "dataset_sha256": "d0030a8c2511096745fc0631710ac2a59acd59dae5f58078ea40a519190cd965",
+  "feature_names": [
+    "home_goals_for_avg_3",
+    "home_goals_against_avg_3",
+    "home_goal_diff_avg_3",
+    "home_home_goals_for_avg_3",
+    "home_home_goals_against_avg_3",
+    "home_away_goals_for_avg_3",
+    "home_away_goals_against_avg_3",
+    "home_goals_for_avg_5",
+    "home_goals_against_avg_5",
+    "home_goal_diff_avg_5",
+    "home_home_goals_for_avg_5",
+    "home_home_goals_against_avg_5",
+    "home_away_goals_for_avg_5",
+    "home_away_goals_against_avg_5",
+    "home_goals_for_avg_10",
+    "home_goals_against_avg_10",
+    "home_goal_diff_avg_10",
+    "home_home_goals_for_avg_10",
+    "home_home_goals_against_avg_10",
+    "home_away_goals_for_avg_10",
+    "home_away_goals_against_avg_10",
+    "away_goals_for_avg_3",
+    "away_goals_against_avg_3",
+    "away_goal_diff_avg_3",
+    "away_home_goals_for_avg_3",
+    "away_home_goals_against_avg_3",
+    "away_away_goals_for_avg_3",
+    "away_away_goals_against_avg_3",
+    "away_goals_for_avg_5",
+    "away_goals_against_avg_5",
+    "away_goal_diff_avg_5",
+    "away_home_goals_for_avg_5",
+    "away_home_goals_against_avg_5",
+    "away_away_goals_for_avg_5",
+    "away_away_goals_against_avg_5",
+    "away_goals_for_avg_10",
+    "away_goals_against_avg_10",
+    "away_goal_diff_avg_10",
+    "away_home_goals_for_avg_10",
+    "away_home_goals_against_avg_10",
+    "away_away_goals_for_avg_10",
+    "away_away_goals_against_avg_10",
+    "home_days_since_last_match",
+    "home_matches_last_7_days",
+    "home_matches_last_14_days",
+    "home_matches_last_21_days",
+    "away_days_since_last_match",
+    "away_matches_last_7_days",
+    "away_matches_last_14_days",
+    "away_matches_last_21_days",
+    "home_opp_adj_goals_for_3",
+    "home_opp_adj_goals_for_5",
+    "home_opp_adj_goals_for_10",
+    "home_opp_adj_goals_against_3",
+    "home_opp_adj_goals_against_5",
+    "home_opp_adj_goals_against_10",
+    "home_opp_adj_goal_diff_3",
+    "home_opp_adj_goal_diff_5",
+    "home_opp_adj_goal_diff_10",
+    "away_opp_adj_goals_for_3",
+    "away_opp_adj_goals_for_5",
+    "away_opp_adj_goals_for_10",
+    "away_opp_adj_goals_against_3",
+    "away_opp_adj_goals_against_5",
+    "away_opp_adj_goals_against_10",
+    "away_opp_adj_goal_diff_3",
+    "away_opp_adj_goal_diff_5",
+    "away_opp_adj_goal_diff_10"
+  ],
+  "feature_names_sha256": "763063ec2e4d3dee1c510a579668989b2759378e4fbc6c36e78e9a880cf2d8b8",
+  "feature_set_version": "retrospective-fdco-features-v2",
+  "hyperparameters": {
+    "C": 1.0,
+    "class_weight": null,
+    "max_iter": 3000,
+    "solver": "lbfgs"
+  },
+  "market_identity": {
+    "identity_spec_version": "v1",
+    "market_code": "OVER_UNDER_CARDS_WEIGHTED",
+    "sport_code": "soccer",
+    "variant_parameters": [
+      "object",
+      [
+        [
+          "line",
+          [
+            "decimal",
+            "3.5"
+          ]
+        ],
+        [
+          "period",
+          [
+            "string",
+            "FULL_TIME"
+          ]
+        ],
+        [
+          "weighting",
+          [
+            "string",
+            "yellow:1,red:2"
+          ]
+        ]
+      ]
+    ]
+  },
+  "market_key": "market_7_cards_weighted_ou_35",
+  "model": "logistic_regression",
+  "model_variant": "goals_rest_plus_opponent_adjusted",
+  "prediction_mode": "RETROSPECTIVE_RESEARCH",
+  "random_seed": 42,
+  "runtime_versions": {
+    "joblib": "1.5.3",
+    "numpy": "2.5.2",
+    "pandas": "3.0.5",
+    "pyarrow": "25.0.1",
+    "python": "3.14.2",
+    "scikit-learn": "1.9.0"
+  },
+  "split_policy": {
+    "final_fit_splits": [
+      "train",
+      "validation"
+    ],
+    "method": "saved chronological event-group splits",
+    "split_metadata": {
+      "test": {
+        "event_groups": 70,
+        "first_event_time": "2024-03-03T15:30:00+00:00",
+        "last_event_time": "2024-05-19T16:00:00+00:00",
+        "observations": 114,
+        "sample_indices_sha256": "b6d169ce386903ccaf9048e93cddf568b177e577103ffad97a8d583882a156ed"
+      },
+      "train": {
+        "event_groups": 324,
+        "first_event_time": "2022-08-05T20:00:00+00:00",
+        "last_event_time": "2023-12-16T15:00:00+00:00",
+        "observations": 543,
+        "sample_indices_sha256": "3a8732da1e219a6fde663bd699240c3846460c6b484c91c59836e614b3b334bf"
+      },
+      "val": {
+        "event_groups": 69,
+        "first_event_time": "2023-12-16T17:30:00+00:00",
+        "last_event_time": "2024-03-03T13:00:00+00:00",
+        "observations": 102,
+        "sample_indices_sha256": "bdf41bcc4b52e2d7a697b91e8f1ad7fd431b571bd2509b3996abbb70c9c206d0"
+      }
+    },
+    "test_used_for": "final evaluation only"
+  },
+  "splits_sha256": "1764e4b67013f607a4c21ce8e64ec326b299e006bd34ef580b6c4559d5cac301",
+  "target_column": "label_cards_weighted_ou_35",
+  "target_definition": {
+    "positive_class": "over",
+    "rule": "HY + AY + 2 * (HR + AR) >= 4"
+  },
+  "training_timestamp": "2026-12-07T08:32:24.427094+00:00"
+}

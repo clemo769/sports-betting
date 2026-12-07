@@ -3,8 +3,8 @@ import hashlib
 from datetime import datetime, timezone
 from io import BytesIO
 import json
-import math
 import re
+import numpy as np
 import pandas as pd
 import xgboost as xgb
 from pathlib import Path
@@ -12,9 +12,10 @@ import logging
 from tempfile import TemporaryDirectory
 from typing import Any
 from uuid import UUID, uuid4
-from sklearn.metrics import log_loss, brier_score_loss, roc_auc_score
+from sklearn.metrics import accuracy_score, log_loss, roc_auc_score
 
 from src.db.ingestion import (
+    persist_market_definition,
     persist_model_evaluation,
     persist_model_version,
     persist_training_run,
@@ -31,6 +32,8 @@ from src.features.training_data import (
     TRAINING_FEATURE_COLUMNS,
     validate_training_dataset,
 )
+from src.market_identity import MarketDefinition
+from src.market_contracts import MarketContractError, get_market_contract_by_identity
 from src.models.training_configuration import (
     TRAINING_CONFIGURATION_VERSION,
     TrainingConfiguration,
@@ -106,13 +109,20 @@ def _local_artifact_uri(path: Path) -> str:
 
 
 def chronological_split_indices(dataset: pd.DataFrame) -> dict[str, tuple[int, int]]:
-    """Return chronological ranges without splitting an identical event-time group."""
+    """Return chronological ranges without splitting an identical event-time group.
+
+    Groups by identical match_date_utc (event-time) and assigns entire groups
+    to train/validation/test to prevent leakage of same-timestamp match results.
+    """
     count = len(dataset)
     if count < 3:
         raise ValueError("training requires at least three examples for train/validation/test splits")
     event_times = pd.to_datetime(dataset["match_date_utc"], utc=True, errors="coerce")
     if event_times.isna().any():
         raise ValueError("chronological training splits require valid match event times")
+
+    # Find group boundaries: (start_index, end_index) for each unique timestamp group
+    # where end_index is EXCLUSIVE (first index of next group, or count)
     group_starts = [0]
     group_starts.extend(
         index
@@ -121,9 +131,19 @@ def chronological_split_indices(dataset: pd.DataFrame) -> dict[str, tuple[int, i
     )
     if len(group_starts) < 3:
         raise ValueError("training requires at least three distinct event-time groups")
-    train_candidates = group_starts[1:-1]
+
+    # Compute group ends (exclusive) - each is the start of the next group
+    group_ends = group_starts[1:] + [count]
+
+    # Group boundaries for splitting: train can end at any group_end (entire groups in train)
+    # Valid train_end candidates: group_ends[0] through group_ends[-2] (must leave at least 2 groups)
+    train_candidates = group_ends[:-2]  # exclude last two group ends
     train_end = min(train_candidates, key=lambda value: (abs(value / count - 0.70), value))
-    validation_candidates = [value for value in group_starts if train_end < value < count]
+
+    # Validation candidates: group_ends after train_end, excluding the last group
+    validation_candidates = [value for value in group_ends if train_end < value < count]
+    if not validation_candidates:
+        raise ValueError("no valid validation split found after train split")
     validation_end = min(
         validation_candidates,
         key=lambda value: (abs(value / count - 0.85), value),
@@ -170,9 +190,31 @@ def _fit_and_evaluate(
             feature_names=list(feature_names),
         )
 
-    training_matrix = matrix_for(dataset.iloc[train_start:train_end])
+    training_segment = dataset.iloc[train_start:train_end]
+    validation_segment = dataset.iloc[validation_start:validation_end]
+    test_segment = dataset.iloc[test_start:test_end]
+    raw_class_order = dataset.iloc[0].get("market_class_order_json")
+    if isinstance(raw_class_order, str):
+        class_order = json.loads(raw_class_order)
+    elif isinstance(raw_class_order, (list, tuple)):
+        class_order = list(raw_class_order)
+    else:
+        class_order = ["under", "over"]
+    if not isinstance(class_order, list) or len(class_order) < 2 or len(set(class_order)) != len(class_order):
+        raise ValueError("strict training requires a unique market class order")
+    class_count = len(class_order)
+    observed_labels = set(dataset["label_value"].astype(int).unique())
+    if not observed_labels.issubset(set(range(class_count))):
+        raise ValueError("training labels do not match the market class order")
+
+    training_matrix = matrix_for(training_segment)
     validation_matrix = matrix_for(dataset.iloc[validation_start:validation_end])
     test_matrix = matrix_for(dataset.iloc[test_start:test_end])
+    training_labels = training_segment["label_value"].astype(int).to_numpy()
+    validation_labels = validation_segment["label_value"].astype(int).reset_index(drop=True)
+    test_labels = test_segment["label_value"].astype(int).reset_index(drop=True)
+    class_counts = np.bincount(training_labels, minlength=class_count).astype(float)
+    training_baseline = (class_counts + 1.0) / (class_counts.sum() + class_count)
     booster = xgb.train(
         parameters,
         training_matrix,
@@ -182,14 +224,79 @@ def _fit_and_evaluate(
     )
     best_iteration = getattr(booster, "best_iteration", None)
     iteration_range = (0, best_iteration + 1) if best_iteration is not None else (0, 0)
-    test_labels = dataset.iloc[test_start:test_end]["label_value"].astype(int).reset_index(drop=True)
-    test_probabilities = booster.predict(test_matrix, iteration_range=iteration_range)
+    def probability_matrix(matrix, labels):
+        raw = np.asarray(booster.predict(matrix, iteration_range=iteration_range), dtype=float)
+        if class_count == 2 and raw.ndim == 1:
+            probabilities = np.column_stack((1.0 - raw, raw))
+        else:
+            probabilities = raw.reshape((-1, class_count))
+        if probabilities.shape != (len(labels), class_count):
+            raise ValueError("model output shape does not match market class order")
+        if not np.isfinite(probabilities).all() or (probabilities < 0).any() or (probabilities > 1).any():
+            raise ValueError("model returned invalid probabilities")
+        if not np.allclose(probabilities.sum(axis=1), 1.0, atol=1e-6, rtol=0.0):
+            raise ValueError("model probabilities do not sum to one")
+        return probabilities
+
+    validation_probabilities = probability_matrix(validation_matrix, validation_labels)
+    test_probabilities = probability_matrix(test_matrix, test_labels)
+    label_indices = list(range(class_count))
+    try:
+        validation_log_loss = float(log_loss(validation_labels, validation_probabilities, labels=label_indices))
+        baseline_log_loss = float(log_loss(
+            validation_labels,
+            np.tile(training_baseline, (len(validation_labels), 1)),
+            labels=label_indices,
+        ))
+    except ValueError:
+        validation_log_loss = None
+        baseline_log_loss = None
+    validation_confidence = validation_probabilities.max(axis=1)
+    validation_correct = validation_probabilities.argmax(axis=1) == validation_labels.to_numpy()
+    calibration_errors = []
+    for lower, upper in ((0.0, 0.5), (0.5, 0.75), (0.75, 0.9), (0.9, 1.0000001)):
+        mask = (validation_confidence >= lower) & (validation_confidence < upper)
+        if mask.any():
+            calibration_errors.append(abs(float(validation_correct[mask].mean()) - float(validation_confidence[mask].mean())))
+    validation_calibration_error = float(np.mean(calibration_errors)) if calibration_errors else None
+    validation_feature_coverage = float(
+        validation_segment.loc[:, list(feature_names)].notna().to_numpy(dtype=float).mean()
+    )
+    source_coverage_values = []
+    if "source_data_reference_json" in validation_segment.columns:
+        for value in validation_segment["source_data_reference_json"]:
+            reference = json.loads(value) if isinstance(value, str) else value
+            evidence = reference.get("source_availability_evidence", []) if isinstance(reference, dict) else []
+            source_coverage_values.append(bool(evidence) and all(
+                isinstance(item, dict) and item.get("availability_status") == "verified"
+                for item in evidence
+            ))
+    validation_source_coverage = float(np.mean(source_coverage_values)) if source_coverage_values else 0.0
+    normalized_entropy = -np.sum(
+        np.clip(validation_probabilities, 1e-12, 1.0) * np.log(np.clip(validation_probabilities, 1e-12, 1.0)),
+        axis=1,
+    ) / np.log(class_count)
+    validation_uncertainty = float(normalized_entropy.mean())
     metrics: dict[str, float | None] = {
-        "log_loss": float(log_loss(test_labels, test_probabilities)),
-        "brier_score": float(brier_score_loss(test_labels, test_probabilities)),
+        "log_loss": float(log_loss(test_labels, test_probabilities, labels=label_indices)),
+        "brier_score": float(np.mean(np.sum((test_probabilities - np.eye(class_count)[test_labels.to_numpy()]) ** 2, axis=1))),
+        "accuracy": float(accuracy_score(test_labels, test_probabilities.argmax(axis=1))),
+        "validation_log_loss": validation_log_loss,
+        "training_frequency_baseline_log_loss": baseline_log_loss,
+        "validation_calibration_error": validation_calibration_error,
+        "validation_sample_count": int(len(validation_labels)),
+        "feature_coverage": validation_feature_coverage,
+        "verified_source_coverage": validation_source_coverage,
+        "prediction_uncertainty": validation_uncertainty,
+        "class_order": class_order,
     }
     try:
-        metrics["roc_auc"] = float(roc_auc_score(test_labels, test_probabilities))
+        if class_count == 2:
+            metrics["roc_auc"] = float(roc_auc_score(test_labels, test_probabilities[:, 1]))
+        else:
+            metrics["roc_auc"] = float(roc_auc_score(
+                test_labels, test_probabilities, labels=label_indices, multi_class="ovr"
+            ))
     except ValueError:
         metrics["roc_auc"] = None
     return booster, best_iteration, metrics
@@ -248,7 +355,11 @@ def register_model_version(
         or not isinstance(training_data_reference.get("dataset_uri"), str)
         or not training_data_reference["dataset_uri"].startswith("local://")
         or training_data_reference.get("prediction_mode") != "STRICT_PRE_MATCH"
-        or training_data_reference.get("label_market") != "O/U_2.5"
+        or not isinstance(training_data_reference.get("label_market"), str)
+        or not training_data_reference.get("label_market")
+        or not isinstance(training_data_reference.get("market_key"), str)
+        or not isinstance(training_data_reference.get("class_order"), list)
+        or len(training_data_reference.get("class_order", [])) < 2
         or training_data_reference.get("feature_versions") != [feature_version]
     ):
         raise ValueError("model registration training reference does not match the strict dataset contract")
@@ -283,11 +394,29 @@ def register_model_version(
         raise ValueError("registered feature_version is absent from training configuration")
     if feature_schema_version not in parsed_configuration.feature_contracts.get("schema_versions", []):
         raise ValueError("registered feature_schema_version is absent from training configuration")
+    if (
+        parsed_configuration.target_definition.get("market") != training_data_reference.get("market_key")
+        or parsed_configuration.target_definition.get("class_order") != training_data_reference.get("class_order")
+    ):
+        raise ValueError("training target definition does not match registered market class contract")
+    market_identity = training_data_reference.get("market_definition")
+    if not is_evidence_dict(market_identity):
+        raise ValueError("model registration requires a canonical market definition")
+    market_definition = MarketDefinition.from_canonical_identity(market_identity)
+    market_identity_sha256 = market_definition.identity_sha256
+    if (
+        training_data_reference.get("market_identity_sha256") != market_identity_sha256
+        or training_data_reference.get("sport_code") != market_definition.sport_code
+        or parsed_configuration.feature_contracts.get("market_identity_sha256") != market_identity_sha256
+        or evaluation_data_reference.get("market_identity_sha256") != market_identity_sha256
+    ):
+        raise ValueError("model registration market identity does not match training and evaluation lineage")
     if evaluation_record.get("evaluation_data_reference", {}).get("dataset_sha256") != (
         evaluation_record.get("evaluation_dataset_sha256")
     ):
         raise ValueError("evaluation dataset reference hash does not match its identity")
     with session_scope(database_url) as session:
+        persist_market_definition(session, market_definition)
         persist_training_run(
             session,
             training_run_id=training_run_id,
@@ -296,6 +425,7 @@ def register_model_version(
             configuration_sha256=configuration_sha256,
             started_at=datetime.fromisoformat(parsed_configuration.training_timestamp),
             finished_at=datetime.now(timezone.utc),
+            market_identity_sha256=market_identity_sha256,
         )
         registered_model = persist_model_version(
             session,
@@ -310,6 +440,7 @@ def register_model_version(
             feature_schema_version=feature_schema_version,
             configuration_reference=configuration_reference,
             evaluation_status="unevaluated",
+            market_identity_sha256=market_identity_sha256,
         )
         persist_model_evaluation(
             session,
@@ -328,6 +459,7 @@ def register_model_version(
             evaluation_configuration=evaluation_record["evaluation_configuration"],
             feature_contracts=parsed_configuration.feature_contracts,
             evaluation_status=evaluation_record["evaluation_status"],
+            market_identity_sha256=market_identity_sha256,
         )
         return registered_model
 
@@ -361,7 +493,35 @@ def train(
     training_timestamp = datetime.now(timezone.utc).isoformat()
     immutable_dataset_path = None
     dataset_uri = None
+    market_definition: MarketDefinition | None = None
+    market_key = "legacy-exploratory" if legacy_exploratory else None
+    class_order = ("under", "over")
     if not legacy_exploratory:
+        if dataset_content is None or dataset_sha256 is None:
+            raise ValueError("strict training requires a hashed dataset snapshot")
+        market_definition = MarketDefinition.from_canonical_identity(
+            json.loads(str(df["market_definition_json"].iloc[0]))
+        )
+        if (
+            set(df["market_identity_sha256"].astype(str)) != {market_definition.identity_sha256}
+            or set(df["sport_code"].astype(str)) != {market_definition.sport_code}
+        ):
+            raise ValueError("strict training dataset market identity is inconsistent")
+        try:
+            market_contract = get_market_contract_by_identity(market_definition.identity_sha256)
+        except MarketContractError:
+            if not (
+                market_definition.sport_code == "football"
+                and market_definition.market_code == "OVER_UNDER_GOALS"
+                and market_definition.variant_parameters.get("line") == 2.5
+            ):
+                raise ValueError("strict training market identity has no canonical market contract") from None
+            market_key = "market_1_ou_25"
+        else:
+            market_key = str(df["market_key"].iloc[0])
+            class_order = tuple(json.loads(str(df["market_class_order_json"].iloc[0])))
+            if class_order != market_contract.label_classes:
+                raise ValueError("strict dataset class order differs from market contract")
         immutable_dataset_path = out_dir / "datasets" / f"{dataset_sha256}.parquet"
         write_immutable_bytes(immutable_dataset_path, dataset_content)
         dataset_uri = _local_artifact_uri(immutable_dataset_path)
@@ -383,15 +543,20 @@ def train(
         },
     }
     code_revision = collect_code_revision(Path(__file__).parents[2])
+    if not legacy_exploratory and "market_class_order_json" in df.columns:
+        class_order = tuple(json.loads(str(df["market_class_order_json"].iloc[0])))
+    class_count = len(class_order)
     params = {
-        "objective": "binary:logistic",
-        "eval_metric": "logloss",
+        "objective": "binary:logistic" if class_count == 2 else "multi:softprob",
+        "eval_metric": "logloss" if class_count == 2 else "mlogloss",
         "eta": 0.1,
         "max_depth": 4,
         "seed": random_seed,
         "nthread": 1,
         "tree_method": "hist",
     }
+    if class_count > 2:
+        params["num_class"] = class_count
     bst, best_iteration, metrics = _fit_and_evaluate(
         df,
         split_indices,
@@ -399,6 +564,8 @@ def train(
         feature_names=TRAINING_FEATURE_COLUMNS,
     )
 
+    dataset_reference: dict[str, Any]
+    feature_contracts: dict[str, Any]
     if legacy_exploratory:
         dataset_reference = {
             "legacy_exploratory": True,
@@ -409,11 +576,15 @@ def train(
         }
         feature_contracts = {"training_contract_version": "LEGACY_EXPLORATORY_NOT_EVIDENCE_SAFE"}
     else:
+        if market_definition is None:
+            raise ValueError("strict training requires a canonical market definition")
         dataset_reference = {
             "dataset_uri": dataset_uri,
             "dataset_sha256": dataset_sha256,
             "training_contract_version": TRAINING_DATA_CONTRACT_VERSION,
             "example_count": len(df),
+            "sport_code": market_definition.sport_code,
+            "market_identity_sha256": market_definition.identity_sha256,
         }
         feature_contracts = {
             "training_contract_version": TRAINING_DATA_CONTRACT_VERSION,
@@ -423,7 +594,15 @@ def train(
                 set(df["feature_generation_version"].astype(str))
             ),
             "prediction_mode": "STRICT_PRE_MATCH",
-            "label_contract": {"market": "O/U_2.5", "rule": "total_goals > 2"},
+            "sport_code": market_definition.sport_code,
+            "market_identity_sha256": market_definition.identity_sha256,
+            "market_key": market_key,
+            "class_order": list(class_order),
+            "label_contract": {
+                "market": str(df["label_market"].iloc[0]) if "label_market" in df.columns else market_key,
+                "market_identity_sha256": market_definition.identity_sha256,
+                "class_order": list(class_order),
+            },
         }
     configuration = TrainingConfiguration(
         configuration_version=TRAINING_CONFIGURATION_VERSION,
@@ -437,7 +616,12 @@ def train(
         },
         random_seed=random_seed,
         feature_names=TRAINING_FEATURE_COLUMNS,
-        target_definition={"market": "O/U_2.5", "positive_class": "over_2.5", "rule": "total_goals > 2"},
+        target_definition={
+            "market": market_key,
+            "label_market": str(df["label_market"].iloc[0]) if "label_market" in df.columns else market_key,
+            "class_order": list(class_order),
+            "market_identity_sha256": market_definition.identity_sha256 if market_definition else None,
+        },
         preprocessing={"missing_value_strategy": "replace with zero"},
         split_policy=split_policy,
         dataset_reference={**dataset_reference, "training_run_id": str(training_run_id)},
@@ -609,13 +793,16 @@ def train(
     )
 
     if register_model:
+        if market_definition is None:
+            raise ValueError("model registration requires a strict market definition")
         verify_strict_training_dataset(features_path, dataset_sha256)
         label_cutoffs = sorted(set(df["label_cutoff"].astype(str)))
         test_example_hashes = df.iloc[test_start:test_end]["training_example_sha256"].astype(str).tolist()
         test_match_ids = df.iloc[test_start:test_end]["match_id"].astype(str).tolist()
-        evaluation_data_reference = {
+        evaluation_data_reference: dict[str, Any] = {
             "dataset_sha256": None,
             "training_dataset_sha256": dataset_sha256,
+            "market_identity_sha256": market_definition.identity_sha256,
             "match_ids": test_match_ids,
             "training_example_sha256": test_example_hashes,
             "period_start": split_policy["test"]["first_event_time"],
@@ -630,11 +817,7 @@ def train(
             ).encode("utf-8")
         ).hexdigest()
         evaluation_data_reference["dataset_sha256"] = evaluation_dataset_sha256
-        evaluation_status = (
-            "passed"
-            if all(math.isfinite(float(metrics[name])) for name in ("log_loss", "brier_score"))
-            else "failed"
-        )
+        evaluation_status = "failed"
         evaluation_record = {
             "evaluation_id": uuid4(),
             "evaluation_dataset_sha256": evaluation_dataset_sha256,
@@ -651,10 +834,11 @@ def train(
                 "final_holdout_only": True,
                 "split_policy": split_policy,
                 "training_configuration_sha256": configuration_sha256,
+                "promotion_eligibility": "not_established_missing_baseline_and_uncertainty",
             },
             "evaluation_status": evaluation_status,
         }
-        training_data_reference = {
+        training_data_reference: dict[str, Any] = {
             "training_contract_version": TRAINING_DATA_CONTRACT_VERSION,
             "dataset_uri": dataset_uri,
             "dataset_sha256": dataset_sha256,
@@ -663,7 +847,12 @@ def train(
             "runtime_versions": configuration.runtime_versions,
             "example_count": len(df),
             "prediction_mode": "STRICT_PRE_MATCH",
-            "label_market": "O/U_2.5",
+            "label_market": str(df["label_market"].iloc[0]) if "label_market" in df.columns else "O/U_2.5",
+            "market_key": market_key,
+            "class_order": list(class_order),
+            "sport_code": market_definition.sport_code,
+            "market_identity_sha256": market_definition.identity_sha256,
+            "market_definition": market_definition.canonical_identity(),
             "label_cutoffs": label_cutoffs,
             "feature_versions": sorted(set(df["feature_version"].astype(str))),
             "schema_versions": sorted(set(df["schema_version"].astype(str))),

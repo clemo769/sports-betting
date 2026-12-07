@@ -220,7 +220,7 @@ class AsOfSelectionService:
                 continue
 
             try:
-                available_at, snapshot_id, snapshot_sha256 = self._availability(record)
+                available_at, snapshot_id, snapshot_sha256 = self.source_record_availability(record)
             except ValueError as error:
                 reason = "invalid_availability_evidence"
                 excluded_sources.append(AsOfExclusion("source_record", record.source_record_id, match.match_id, reason))
@@ -749,13 +749,30 @@ class AsOfSelectionService:
             return {}
         return {}
 
-    def _availability(self, record: SourceRecord) -> tuple[datetime | None, str | None, str | None]:
-        raw_reference = self._raw_reference(record)
+    @staticmethod
+    def source_record_availability(record: SourceRecord) -> tuple[datetime | None, str | None, str | None]:
+        """Validate a source record's availability using the selection contract."""
+        raw_reference = AsOfSelectionService._raw_reference(record)
         source_snapshot_sha256 = raw_reference.get("source_snapshot_sha256")
         if source_snapshot_sha256 is None:
             source_snapshot_sha256 = raw_reference.get("snapshot_sha256")
         source_snapshot_id = raw_reference.get("source_snapshot_id") or raw_reference.get("snapshot_id")
         basis = record.availability_basis
+        row_evidence = raw_reference.get("source_row_evidence")
+        row_availability = (
+            row_evidence.get("availability")
+            if is_evidence_dict(row_evidence)
+            else None
+        )
+        if (
+            basis == AvailabilityBasis.SNAPSHOT.value
+            and is_evidence_dict(row_availability)
+            and row_availability.get("status") == "unknown"
+        ):
+            raise AsOfSelectionError(
+                f"snapshot source record {record.source_record_id} conflicts with "
+                "source-row evidence that records unknown availability"
+            )
         available_at = resolve_source_available_at(
             availability_basis=basis,
             source_available_ts=record.source_available_ts,
@@ -776,6 +793,14 @@ class AsOfSelectionService:
                 raise AsOfSelectionError(
                     f"snapshot source record {record.source_record_id} commit reference mismatch"
                 )
+            if record.source == "openfootball" and (
+                raw_reference.get("source_repository") == "openfootball/football.json"
+                or (
+                    isinstance(source_snapshot_id, str)
+                    and source_snapshot_id.startswith("github:openfootball/football.json:")
+                )
+            ):
+                return None, source_snapshot_id, source_snapshot_sha256
         return available_at, source_snapshot_id, source_snapshot_sha256
 
     @staticmethod

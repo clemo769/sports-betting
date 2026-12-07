@@ -11,6 +11,7 @@ import pytest
 from scripts.fetch_openfootball import fetch_matches
 from scripts.generate_venue_metadata import generate_venue_metadata
 from scripts.parse_fdco_csv import parse as parse_fdco
+from src.ingestion.openfootball_capture import capture_openfootball_snapshot
 from src.source_evidence import canonical_content_sha256
 from src.temporal import resolve_local_event_time, resolve_venue_timezone
 
@@ -328,6 +329,66 @@ def _openfootball_responses(commit_sha="abc123"):
     return get, snapshot_bytes
 
 
+class _CaptureClock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return cls(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+
+
+def test_openfootball_capture_retains_each_fetch_without_claiming_availability(monkeypatch, tmp_path):
+    mock_get, snapshot_bytes = _openfootball_responses()
+    monkeypatch.setattr("scripts.fetch_openfootball.requests.get", mock_get)
+    monkeypatch.setattr("src.ingestion.openfootball_capture.datetime", _CaptureClock)
+    capture_dir = tmp_path / "evidence"
+
+    first_path = fetch_matches("2023-24", "premier-league", tmp_path / "first", capture_dir=capture_dir)
+    second_path = fetch_matches("2023-24", "premier-league", tmp_path / "second", capture_dir=capture_dir)
+
+    first = pd.read_csv(first_path).iloc[0]
+    second = pd.read_csv(second_path).iloc[0]
+    assert first["snapshot_row_identity"] == second["snapshot_row_identity"]
+    assert pd.isna(first["source_available_ts"])
+    assert pd.isna(first["first_observed_at"])
+    assert pd.isna(first["availability_basis"])
+    reference = json.loads(first["raw_reference"])
+    assert reference["source_row_evidence"]["availability"]["status"] == "unknown"
+    assert Path(reference["captured_snapshot_path"]).read_bytes() == snapshot_bytes
+    manifests = sorted((capture_dir / "captures").glob("*.json"))
+    assert len(manifests) == 2
+    records = [json.loads(path.read_bytes()) for path in manifests]
+    assert records[0]["capture_id"] != records[1]["capture_id"]
+    assert {item["snapshot_sha256"] for item in records} == {hashlib.sha256(snapshot_bytes).hexdigest()}
+    assert all(item["provider_publication_timestamp"] is None for item in records)
+    assert all(item["capture_observed_at"] == "2026-01-01T12:00:00+00:00" for item in records)
+    for row in (first, second):
+        manifest_bytes = Path(row["capture_manifest_path"]).read_bytes()
+        assert row["capture_manifest_sha256"] == hashlib.sha256(manifest_bytes).hexdigest()
+        assert json.loads(manifest_bytes)["capture_id"] == row["capture_id"]
+        assert row["capture_observed_at"] == "2026-01-01T12:00:00+00:00"
+    assert first["capture_id"] != second["capture_id"]
+
+
+def test_openfootball_capture_preserves_changed_content_and_rejects_future_revision(monkeypatch, tmp_path):
+    monkeypatch.setattr("src.ingestion.openfootball_capture.datetime", _CaptureClock)
+    kwargs = {
+        "snapshot_id": "test-snapshot",
+        "source_file_path": "2023-24/en.1.json",
+        "commit_sha": "test-commit",
+        "commit_timestamp": "2025-03-27T20:52:42+01:00",
+        "capture_dir": tmp_path,
+    }
+    original = capture_openfootball_snapshot(content=b'{"matches":[]}', **kwargs)
+    changed = capture_openfootball_snapshot(content=b'{"matches":[{}]}', **kwargs)
+    assert original["snapshot_sha256"] != changed["snapshot_sha256"]
+    assert Path(original["snapshot_path"]).read_bytes() == b'{"matches":[]}'
+    assert Path(changed["snapshot_path"]).read_bytes() == b'{"matches":[{}]}'
+    manifest = json.loads(Path(original["capture_manifest_path"]).read_bytes())
+    assert manifest["provider_commit_timestamp"] == "2025-03-27T19:52:42+00:00"
+    kwargs["commit_timestamp"] = "9999-01-01T00:00:00+00:00"
+    with pytest.raises(ValueError, match="later than capture"):
+        capture_openfootball_snapshot(content=b'{"matches":[]}', **kwargs)
+
+
 def test_openfootball_preserves_raw_event_and_snapshot_provenance(monkeypatch, tmp_path):
     mock_get, snapshot_bytes = _openfootball_responses()
     monkeypatch.setattr("scripts.fetch_openfootball.requests.get", mock_get)
@@ -343,9 +404,9 @@ def test_openfootball_preserves_raw_event_and_snapshot_provenance(monkeypatch, t
     assert first["venue_timezone"] == "Europe/London"
     assert first["source_event_ts"] == "2024-01-15T20:00:00+00:00"
     assert pd.isna(first["source_published_ts"])
-    assert first["availability_basis"] == "snapshot"
-    assert first["snapshot_available_at"] == "2025-03-27T19:52:42+00:00"
-    assert first["source_available_ts"] == first["snapshot_available_at"]
+    assert pd.isna(first["availability_basis"])
+    assert pd.isna(first["snapshot_available_at"])
+    assert pd.isna(first["source_available_ts"])
     assert first["source_available_ref"] == "abc123"
     assert first["source_file_path"] == "2023-24/en.1.json"
     assert first["source_snapshot_id"] == (
@@ -359,6 +420,7 @@ def test_openfootball_preserves_raw_event_and_snapshot_provenance(monkeypatch, t
 
     raw_reference = json.loads(first["raw_reference"])
     assert raw_reference["source_commit_sha"] == "abc123"
+    assert raw_reference["source_commit_timestamp"] == "2025-03-27T19:52:42+00:00"
     assert raw_reference["source_snapshot_id"] == first["source_snapshot_id"]
     assert raw_reference["source_event_date_raw"] == "2024-01-15"
     assert raw_reference["source_event_time_raw"] == "20:00"
@@ -369,7 +431,7 @@ def test_openfootball_preserves_raw_event_and_snapshot_provenance(monkeypatch, t
     assert evidence["snapshot"]["source_file_path"] == "2023-24/en.1.json"
     assert evidence["availability"]["available_ref"] == "abc123"
     assert evidence["availability"]["provider_published_at"] is None
-    assert evidence["availability"]["status"] == "snapshot_available"
+    assert evidence["availability"]["status"] == "unknown"
     assert evidence["revision"]["ordering_status"] == "unavailable"
     assert evidence["identity"]["provider_logical_record_id"] is None
     assert ast.literal_eval(first["result_finality"])["status"] == "final"
@@ -511,8 +573,9 @@ def test_adapter_rows_preserve_evidence_through_linked_record_persistence(monkey
 
     assert persisted_openfootball.source_published_ts is None
     assert persisted_openfootball.first_observed_at is None
-    assert persisted_openfootball.availability_basis == "snapshot"
-    assert persisted_openfootball.source_available_ts == persisted_openfootball.snapshot_available_at
+    assert persisted_openfootball.availability_basis is None
+    assert persisted_openfootball.source_available_ts is None
+    assert persisted_openfootball.snapshot_available_at is None
     assert persisted_openfootball.source_available_ref == "abc123"
     assert openfootball_raw_reference["source_repository"] == "openfootball/football.json"
     assert openfootball_raw_reference["source_file_path"] == "2023-24/en.1.json"
