@@ -57,6 +57,15 @@ jobs:
             echo "::error::Configure SPORTS_PROSPECTIVE_DATASET_ROOT as a durable path on the self-hosted runner."
             exit 1
           fi
+          mkdir -p "$SPORTS_CAPTURE_ROOT" "$SPORTS_PROSPECTIVE_DATASET_ROOT"
+          if [[ ! -w "$SPORTS_CAPTURE_ROOT" ]]; then
+            echo "::error::SPORTS_CAPTURE_ROOT is not writable on the self-hosted runner."
+            exit 1
+          fi
+          if [[ ! -w "$SPORTS_PROSPECTIVE_DATASET_ROOT" ]]; then
+            echo "::error::SPORTS_PROSPECTIVE_DATASET_ROOT is not writable on the self-hosted runner."
+            exit 1
+          fi
 
       - name: Capture due sources and link fixtures
         id: collection
@@ -112,6 +121,7 @@ jobs:
           --season "$PREMIER_LEAGUE_SEASON"
           --dataset-dir "$SPORTS_PROSPECTIVE_DATASET_ROOT/$PREMIER_LEAGUE_SEASON"
           --output "$SPORTS_PROSPECTIVE_DATASET_ROOT/$PREMIER_LEAGUE_SEASON/prospective_health_report.json"
+          --history-dir "$SPORTS_PROSPECTIVE_DATASET_ROOT/$PREMIER_LEAGUE_SEASON/monitoring"
 
       - name: Upload prospective dataset artifacts
         if: always()
@@ -121,7 +131,8 @@ jobs:
           path: |
             ${{ vars.SPORTS_PROSPECTIVE_DATASET_ROOT }}/${{ inputs.season || vars.PREMIER_LEAGUE_SEASON || '2026-27' }}/prospective_training_report.json
             ${{ vars.SPORTS_PROSPECTIVE_DATASET_ROOT }}/${{ inputs.season || vars.PREMIER_LEAGUE_SEASON || '2026-27' }}/prospective_health_report.json
+            ${{ vars.SPORTS_PROSPECTIVE_DATASET_ROOT }}/${{ inputs.season || vars.PREMIER_LEAGUE_SEASON || '2026-27' }}/monitoring/*.json
             ${{ vars.SPORTS_PROSPECTIVE_DATASET_ROOT }}/${{ inputs.season || vars.PREMIER_LEAGUE_SEASON || '2026-27' }}/market_*/dataset-*.parquet
             ${{ vars.SPORTS_PROSPECTIVE_DATASET_ROOT }}/${{ inputs.season || vars.PREMIER_LEAGUE_SEASON || '2026-27' }}/market_*/manifest.json
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 90

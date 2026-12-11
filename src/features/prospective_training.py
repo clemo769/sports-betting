@@ -452,6 +452,10 @@ def feature_row_from_snapshot(feature_set: FeatureSet) -> dict[str, Any]:
 
 def _reason_code(error: Exception) -> str:
     message = str(error).casefold()
+    if "missing features" in message:
+        return "missing_required_features"
+    if "feature row" in message or "feature snapshot" in message or "source_data_reference" in message:
+        return "feature_payload_invalid"
     if "no eligible result observation" in message:
         return "no_verified_final_result"
     if "required fields" in message or "missing" in message and "label" in message:
@@ -539,6 +543,9 @@ def build_market_dataset_from_snapshots(
         match = matches_by_id.get(match_id)
         if match is None:
             exclusions["match_not_found"] += 1
+            continue
+        if match.status == "cancelled":
+            exclusions["fixture_cancelled"] += 1
             continue
         snapshot, exclusion = select_prematch_snapshot(snapshots, match)
         if snapshot is None:

@@ -224,6 +224,39 @@ def test_ingestion_persists_provider_updates_as_distinct_revisions():
     assert len({item.result_observation_id for item in fdco_observations}) == 2
 
 
+def test_ingestion_marks_existing_match_completed_when_result_arrives(monkeypatch):
+    canonical_id = uuid4()
+    event_times = {str(canonical_id): datetime(2024, 5, 12, 15, 0, tzinfo=timezone.utc)}
+    scheduled_rows = linked_pair(canonical_id)
+    for row in scheduled_rows:
+        row["home_goals"] = None
+        row["away_goals"] = None
+    session = FakeSession()
+
+    persist_linked_records(session, scheduled_rows, event_times)
+    match = next(item for item in session.added if isinstance(item, Match))
+    assert match.status == "scheduled"
+
+    monkeypatch.setattr(
+        "src.db.ingestion.SourceRecordRepository.find_identity",
+        lambda repository, source, source_id, revision: next(
+            (
+                item
+                for item in session.added
+                if isinstance(item, SourceRecord)
+                and item.source == source
+                and item._source_id == source_id
+                and item.source_revision == revision
+            ),
+            None,
+        ),
+    )
+
+    persist_linked_records(session, linked_pair(canonical_id), event_times)
+
+    assert match.status == "completed"
+
+
 def test_ingestion_rejects_non_positive_source_revision_before_writing():
     canonical_id = uuid4()
     records = linked_pair(canonical_id)

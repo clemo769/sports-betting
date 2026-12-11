@@ -12,6 +12,8 @@ from scripts.report_prospective_health import (
 from src.db.models import FeatureSet, Match
 from src.features.prospective_training import (
     TRAINING_FEATURE_COLUMNS,
+    _reason_code,
+    build_market_dataset_from_snapshots,
     canonical_dataset_sha256,
     persist_market_dataset,
     select_prematch_snapshot,
@@ -136,7 +138,7 @@ def test_snapshot_lifecycle_counts_invalid_superseded_and_valid_snapshots():
 
     lifecycle = _snapshot_lifecycle(
         _NoSourceSession(),
-        matches=[match],
+        matches=[match, _match()],
         snapshots_by_match={match.match_id: [valid, superseded, after_cutoff, bad_payload]},
     )
 
@@ -147,6 +149,7 @@ def test_snapshot_lifecycle_counts_invalid_superseded_and_valid_snapshots():
     assert counts["snapshot_cutoff_violation"] == 1
     assert counts["snapshot_invalid_payload"] == 1
     assert counts["matches_with_valid_snapshot"] == 1
+    assert counts["matches_without_valid_snapshot"] == 1
 
 
 def _rows() -> pd.DataFrame:
@@ -321,3 +324,41 @@ def test_select_prematch_snapshot_rejects_non_strict_mode():
 
     assert selected is None
     assert reason == "no_pre_kickoff_feature_snapshot"
+
+
+def test_reason_code_distinguishes_feature_failures_from_other_value_errors():
+    assert _reason_code(ValueError("feature set x is missing features: home_elo")) == (
+        "missing_required_features"
+    )
+    assert _reason_code(ValueError("feature row x lacks source evidence")) == (
+        "feature_payload_invalid"
+    )
+
+
+class _CancelledMatchSession:
+    def __init__(self, match):
+        self.match = match
+
+    def scalars(self, statement):
+        return [self.match] if "from match" in str(statement).casefold() else []
+
+
+def test_cancelled_fixture_is_explicitly_excluded_from_market_datasets(monkeypatch):
+    match = _match()
+    match.status = "cancelled"
+    snapshot = _snapshot(match, created_at=KICKOFF - timedelta(minutes=30))
+    monkeypatch.setattr(
+        "src.features.prospective_training.load_strict_snapshots",
+        lambda *args, **kwargs: {match.match_id: [snapshot]},
+    )
+
+    report = build_market_dataset_from_snapshots(
+        _CancelledMatchSession(match),
+        league="premier-league",
+        season_code="2627",
+        market_key="market_1_ou_25",
+        label_cutoff=KICKOFF + timedelta(days=1),
+    )
+
+    assert report["eligible_training_examples"] == 0
+    assert report["exclusions"] == {"fixture_cancelled": 1}

@@ -1773,7 +1773,7 @@ def persist_linked_records(
         if any(not first.get(field) for field in required):
             raise ValueError(f"canonical match {canonical_id} is missing required match fields")
         match_id = UUID(canonical_id)
-        completed = all(
+        completed = any(
             _goal_value(row.get("home_goals")) is not None
             and _goal_value(row.get("away_goals")) is not None
             for row in group
@@ -1786,6 +1786,8 @@ def persist_linked_records(
                 or existing_match.away_team.strip().lower() != str(first["away_team"]).strip().lower()
             ):
                 raise ValueError(f"canonical match {canonical_id} conflicts with its existing identity")
+            if completed and existing_match.status != "cancelled":
+                existing_match.status = "completed"
             continue
         prepared_matches[match_id] = Match(
             match_id=match_id,
