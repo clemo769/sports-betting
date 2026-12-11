@@ -43,6 +43,7 @@ Design invariants (constraints honoured):
 
 import csv
 import hashlib
+import io
 import json
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -53,7 +54,11 @@ import pandas as pd
 
 from src.normalization.team_aliases import team_identity_evidence, to_canonical
 from src.source_evidence import build_source_row_evidence, canonical_content_sha256
-from src.temporal import resolve_local_event_time, resolve_venue_timezone
+from src.temporal import (
+    resolve_competition_timezone,
+    resolve_local_event_time,
+    resolve_venue_timezone,
+)
 
 # parser version for provenance
 PARSER_VERSION = "fixture_producer_v1"
@@ -145,8 +150,11 @@ def _season_from_filename(filename: str) -> str:
 def produce_fixture_records(
     csv_path: Path,
     *,
+    content: bytes | None = None,
     league: str = "premier-league",
     venue_metadata: Mapping[str, Mapping[str, str]] | None = None,
+    source_filename: str | None = None,
+    season: str | None = None,
 ) -> list[dict[str, Any]]:
     """Build unlinked source-record row dicts for one FDCO season CSV.
 
@@ -155,17 +163,21 @@ def produce_fixture_records(
     and no ``canonical_match_id``). Each fixture row produces exactly one
     immutable source record at ``source_revision=1`` with unknown availability.
 
+    When ``content`` is supplied the exact immutable snapshot bytes are parsed
+    without reading or rewriting the provider file. ``csv_path`` is then only a
+    filename label; it need not exist.
+
     This function does not touch the database; the caller passes the rows to
     ``persist_linked_records(session, records, event_times)`` (or to the linker
     first, to establish canonical match identities).
     """
     csv_path = Path(csv_path)
-    if not csv_path.exists():
+    if content is None and not csv_path.exists():
         raise FileNotFoundError(f"fixture snapshot file not found: {csv_path}")
+    raw_bytes = content if content is not None else csv_path.read_bytes()
 
-    df = pd.read_csv(csv_path, dtype={"Date": "string", "Time": "string"})
-    with csv_path.open("r", encoding="utf-8-sig", newline="") as source_file:
-        raw_csv_rows = list(csv.reader(source_file))
+    df = pd.read_csv(io.BytesIO(raw_bytes), dtype={"Date": "string", "Time": "string"})
+    raw_csv_rows = list(csv.reader(io.StringIO(raw_bytes.decode("utf-8-sig"))))
     if not raw_csv_rows:
         raise ValueError("CSV source is empty")
     raw_columns = raw_csv_rows[0]
@@ -180,9 +192,10 @@ def produce_fixture_records(
         if column not in df.columns:
             raise ValueError(f"Missing required column: {column}")
 
-    snapshot_sha256 = hashlib.sha256(csv_path.read_bytes()).hexdigest()
-    source_snapshot_id = f"fdco:{csv_path.name}:sha256:{snapshot_sha256}"
-    season = _season_from_filename(csv_path.name)
+    filename = source_filename or csv_path.name
+    snapshot_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    source_snapshot_id = f"fdco:{filename}:sha256:{snapshot_sha256}"
+    season = season or _season_from_filename(csv_path.name)
     ingest_ts = datetime.now(timezone.utc)
 
     records: list[dict[str, Any]] = []
@@ -199,7 +212,7 @@ def produce_fixture_records(
         raw_date = None if pd.isna(raw_date_value) else str(raw_date_value)
         raw_time = None if raw_time_value is None or pd.isna(raw_time_value) else str(raw_time_value)
 
-        source_id = f"{csv_path.name}:{row_index}"
+        source_id = f"{filename}:{row_index}"
         venue = dict((venue_metadata or {}).get(source_id, {}))
         venue_name = venue.get("venue_name") or _column_value(row, "venue", "ground", "stadium")
         venue_country = venue.get("venue_country") or _column_value(row, "venue_country", "country")
@@ -212,6 +225,11 @@ def produce_fixture_records(
             venue_country=venue_country,
             venue_timezone=venue_timezone,
         )
+        if timezone_name is None and timezone_basis in {"missing_venue", "missing_venue_timezone"}:
+            timezone_name, timezone_basis = resolve_competition_timezone(
+                league=league,
+                venue_country=venue_country,
+            )
         local_event_time = _local_event_time(raw_date, raw_time)
         resolution_error = None
         event_time = None
@@ -235,7 +253,7 @@ def produce_fixture_records(
         revision = 1
         schedule_values: list[dict[str, Any]] = [
             {
-                "revision": revision,
+                "revision": source_snapshot_id,
                 # kickoff_utc is the fixture's scheduled kickoff as a resolved UTC
                 # instant; it is a source-value, never a publication timestamp.
                 "kickoff_utc": event_time.isoformat() if event_time is not None else None,
@@ -252,7 +270,7 @@ def produce_fixture_records(
             snapshot_sha256=snapshot_sha256,
             source_repository=None,
             source_file_path=None,
-            filename=csv_path.name,
+            filename=filename,
             row_locator={"type": "csv_data_record_index", "value": row_index},
             raw_row_content={"columns": raw_columns, "values": raw_rows[row_index]},
             availability={
@@ -292,7 +310,7 @@ def produce_fixture_records(
             "provider": SOURCE,
             "source_snapshot_id": source_snapshot_id,
             "source_snapshot_sha256": snapshot_sha256,
-            "original_filename": csv_path.name,
+            "original_filename": filename,
             "row_index": row_index,
             "source_event_date_raw": raw_date,
             "source_event_time_raw": raw_time,

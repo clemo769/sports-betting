@@ -8,6 +8,7 @@ import pytest
 
 from src.db import ingestion
 from src.db.ingestion import (
+    _reference_without_team_normalization,
     persist_feature_set,
     persist_linked_records,
     persist_model_version,
@@ -300,6 +301,42 @@ def test_ingestion_rejects_changed_provenance_without_new_source_revision(monkey
     assert not any(isinstance(item, SourceRecord) for item in session.added)
 
 
+def test_team_normalization_only_reference_change_is_not_provider_update():
+    base = {
+        "source_row_evidence": {
+            "snapshot": {"snapshot_id": "snap", "snapshot_sha256": "a" * 64},
+            "row": {"raw_content": {"home": "Ipswich"}},
+            "adapter_enrichment": {
+                "team_identity": {
+                    "source_name": "Ipswich",
+                    "resolved_name": "Ipswich",
+                    "resolution_status": "source_name_only",
+                    "mapping_version": "team-aliases-v1",
+                    "mapping_sha256": "b" * 64,
+                },
+                "other_enrichment": {"stable": True},
+            },
+        }
+    }
+    reconciled = json.loads(json.dumps(base))
+    reconciled["source_row_evidence"]["adapter_enrichment"]["team_identity"].update({
+        "resolved_name": "Ipswich Town",
+        "resolution_status": "mapped_with_versioned_aliases",
+        "mapping_version": "team-aliases-v2",
+        "mapping_sha256": "c" * 64,
+        "canonical_reconciliation": "current_alias_registry",
+    })
+    changed_row = json.loads(json.dumps(base))
+    changed_row["source_row_evidence"]["row"]["raw_content"]["home"] = "Different"
+
+    assert _reference_without_team_normalization(json.dumps(base)) == (
+        _reference_without_team_normalization(json.dumps(reconciled))
+    )
+    assert _reference_without_team_normalization(json.dumps(base)) != (
+        _reference_without_team_normalization(json.dumps(changed_row))
+    )
+
+
 def test_ingestion_persists_verified_match_and_source_provenance():
     canonical_id = uuid4()
     session = FakeSession()
@@ -337,6 +374,26 @@ def test_ingestion_persists_verified_match_and_source_provenance():
         for observation in observations
     )
     assert session.flushed
+
+
+def test_ingestion_marks_missing_goal_placeholders_as_scheduled():
+    canonical_id = uuid4()
+    records = linked_pair(canonical_id)
+    for record in records:
+        record["home_goals"] = float("nan")
+        record["away_goals"] = float("nan")
+    session = FakeSession()
+    result = persist_linked_records(
+        session,
+        records,
+        {str(canonical_id): datetime(2024, 5, 12, 15, 0, tzinfo=timezone.utc)},
+    )
+
+    matches = [entity for entity in session.added if isinstance(entity, Match)]
+    assert result["matches_inserted"] == 1
+    assert result["result_observations_inserted"] == 0
+    assert len(matches) == 1
+    assert matches[0].status == "scheduled"
 
 
 def test_ingestion_persists_snapshot_availability_evidence_without_changing_identity():

@@ -219,7 +219,7 @@ def build_as_of_features(
         if selection.unresolved_issues:
             blocking = [
                 issue for issue in selection.unresolved_issues
-                if issue.code in blocking_issue_codes
+                if issue.code in blocking_issue_codes and issue.scope == "selection"
             ]
             if blocking:
                 codes = ", ".join(sorted({issue.code for issue in blocking}))
@@ -511,6 +511,7 @@ def build_as_of_features(
                     {
                         "code": issue.code,
                         "message": issue.message,
+                        "scope": issue.scope,
                         "match_id": str(issue.match_id) if issue.match_id else None,
                         "observation_id": str(issue.observation_id) if issue.observation_id else None,
                         "source_record_id": str(issue.source_record_id) if issue.source_record_id else None,

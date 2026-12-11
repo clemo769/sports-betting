@@ -587,7 +587,10 @@ def train(
                 raise ValueError("strict dataset class order differs from market contract")
         immutable_dataset_path = out_dir / "datasets" / f"{dataset_sha256}.parquet"
         write_immutable_bytes(immutable_dataset_path, dataset_content)
-        dataset_uri = _local_artifact_uri(immutable_dataset_path)
+        dataset_uri = (
+            _local_artifact_uri(immutable_dataset_path)
+            if register_model else str(immutable_dataset_path)
+        )
         feature_versions = sorted(set(df["feature_version"].astype(str)))
         if len(feature_versions) != 1:
             raise ValueError("strict training requires exactly one feature_version")

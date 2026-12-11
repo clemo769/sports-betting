@@ -35,6 +35,7 @@ class AsOfIssue:
     match_id: UUID | None = None
     observation_id: UUID | None = None
     source_record_id: UUID | None = None
+    scope: str = "selection"
 
 
 @dataclass(frozen=True)
@@ -248,7 +249,13 @@ class AsOfSelectionService:
                 reason = "invalid_availability_evidence"
                 excluded_sources.append(AsOfExclusion("source_record", record.source_record_id, match.match_id, reason))
                 source_decisions[record.source_record_id] = (False, "invalid", reason, None)
-                issues.append(AsOfIssue(reason, str(error), match.match_id, source_record_id=record.source_record_id))
+                issues.append(AsOfIssue(
+                    reason,
+                    str(error),
+                    match.match_id,
+                    source_record_id=record.source_record_id,
+                    scope="record",
+                ))
                 continue
 
             if available_at is None:
@@ -700,19 +707,7 @@ class AsOfSelectionService:
         selected_observations: list[SelectedResultObservation] = []
         for match_id, rows in active_by_match.items():
             rows.sort(key=lambda row: (row.observed_at, str(row.result_observation_id)))
-            payloads = {
-                json.dumps(
-                    {
-                        key: value
-                        for key, value in row.result_data.items()
-                        if key != "result_finality"
-                    },
-                    sort_keys=True,
-                    separators=(",", ":"),
-                )
-                for row in rows
-            }
-            if len(rows) > 1 and len(payloads) > 1:
+            if len(rows) > 1 and self._result_facts_conflict(rows):
                 issues.append(AsOfIssue(
                     "conflicting_active_results",
                     "Multiple independent active result observations disagree at the cutoff.",
@@ -1145,6 +1140,32 @@ class AsOfSelectionService:
     @staticmethod
     def _exclusion_key(row: AsOfExclusion) -> tuple[str, ...]:
         return (row.record_type, str(row.match_id or ""), str(row.record_id), row.reason)
+
+    @staticmethod
+    def _result_fact_values(result_data: dict[str, Any]) -> dict[str, Any]:
+        """Return only comparable result facts, never observation metadata."""
+        values: dict[str, Any] = {}
+        for key in ("home_goals", "away_goals"):
+            value = result_data.get(key)
+            if value is not None:
+                values[key] = value
+        stats = result_data.get("fdco_stats")
+        if is_evidence_dict(stats):
+            for key in ("hthg", "htag", "hc", "ac", "hy", "ay", "hr", "ar"):
+                value = stats.get(key)
+                if value is not None:
+                    values[f"fdco_stats.{key}"] = value
+        return values
+
+    @classmethod
+    def _result_facts_conflict(cls, rows: list[SelectedResultObservation]) -> bool:
+        observed: dict[str, set[str]] = defaultdict(set)
+        for row in rows:
+            for key, value in cls._result_fact_values(row.result_data).items():
+                observed[key].add(
+                    json.dumps(value, sort_keys=True, separators=(",", ":"))
+                )
+        return any(len(values) > 1 for values in observed.values())
 
     @staticmethod
     def _issue_key(row: AsOfIssue) -> tuple[str, ...]:

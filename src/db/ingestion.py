@@ -103,6 +103,34 @@ def _goal_value(value: Any) -> int | None:
     return goals
 
 
+def _reference_without_team_normalization(raw_reference: Any) -> Any:
+    """Normalize adapter-only team alias output for immutability comparison."""
+    if raw_reference is None:
+        return None
+    if isinstance(raw_reference, dict):
+        reference = raw_reference
+    else:
+        try:
+            reference = json.loads(str(raw_reference))
+        except (TypeError, ValueError):
+            return raw_reference
+    if not is_evidence_dict(reference):
+        return raw_reference
+    evidence = reference.get("source_row_evidence")
+    if not is_evidence_dict(evidence):
+        return canonical_json_bytes(reference)
+    adapter = evidence.get("adapter_enrichment")
+    if not is_evidence_dict(adapter):
+        return canonical_json_bytes(reference)
+    normalized_adapter = dict(adapter)
+    normalized_adapter.pop("team_identity", None)
+    normalized_evidence = dict(evidence)
+    normalized_evidence["adapter_enrichment"] = normalized_adapter
+    normalized_reference = dict(reference)
+    normalized_reference["source_row_evidence"] = normalized_evidence
+    return canonical_json_bytes(normalized_reference)
+
+
 def _require_nonempty(value: Any, field_name: str) -> str:
     if value is None or str(value).strip() == "":
         raise ValueError(f"{field_name} must be a non-empty string")
@@ -139,6 +167,20 @@ def _result_payload_without_capture_time(result_data: dict[str, Any]) -> dict[st
         for key, value in result_data.items()
         if key not in {"observation_time_evidence", "timestamp_claims"}
     }
+
+
+def _result_fact_values(result_data: dict[str, Any]) -> dict[str, Any]:
+    values = {
+        key: result_data.get(key)
+        for key in ("home_goals", "away_goals")
+        if result_data.get(key) is not None
+    }
+    stats = result_data.get("fdco_stats")
+    if isinstance(stats, dict):
+        observed_stats = {key: value for key, value in stats.items() if value is not None}
+        if observed_stats:
+            values["fdco_stats"] = observed_stats
+    return values
 
 
 def _source_revision(value: Any) -> int:
@@ -382,34 +424,36 @@ def _validate_complete_source_reference(
                 if stored_identity != item["snapshot_row_identity"]:
                     raise ValueError(f"source_record_id {source_record_id} row identity differs from feature evidence")
 
-        capture_metadata = [target_metadata, *prior_metadata]
-        verified_capture_references: set[tuple[str, str]] = set()
-        for metadata in capture_metadata:
-            fields = metadata.get("fields") if is_evidence_dict(metadata) else None
-            if not is_evidence_dict(fields):
+
+
+    capture_metadata = [target_metadata, *prior_metadata]
+    verified_capture_references: set[tuple[str, str]] = set()
+    for metadata in capture_metadata:
+        fields = metadata.get("fields") if is_evidence_dict(metadata) else None
+        if not is_evidence_dict(fields):
+            continue
+        for field in fields.values():
+            evidence_rows = field.get("evidence") if is_evidence_dict(field) else None
+            if not is_evidence_list(evidence_rows):
                 continue
-            for field in fields.values():
-                evidence_rows = field.get("evidence") if is_evidence_dict(field) else None
-                if not is_evidence_list(evidence_rows):
+            for evidence in evidence_rows:
+                capture_evidence = evidence.get("capture_evidence") if is_evidence_dict(evidence) else None
+                source_record_id = evidence.get("source_record_id") if is_evidence_dict(evidence) else None
+                if not is_evidence_dict(capture_evidence) or not isinstance(source_record_id, str):
                     continue
-                for evidence in evidence_rows:
-                    capture_evidence = evidence.get("capture_evidence") if is_evidence_dict(evidence) else None
-                    source_record_id = evidence.get("source_record_id") if is_evidence_dict(evidence) else None
-                    if not is_evidence_dict(capture_evidence) or not isinstance(source_record_id, str):
-                        continue
-                    capture_id = capture_evidence.get("capture_id")
-                    if not isinstance(capture_id, str):
-                        raise ValueError("capture evidence requires capture_id")
-                    key = (source_record_id, capture_id)
-                    if key in verified_capture_references:
-                        continue
-                    source_record = session.get(SourceRecord, UUID(source_record_id))
-                    if source_record is None:
-                        raise ValueError(f"capture evidence source_record_id {source_record_id} does not exist")
-                    if mode is PredictionMode.STRICT_PRE_MATCH and AsOfSelectionService.is_synthetic_source_record(source_record):
-                        raise ValueError(f"source_record_id {source_record_id} is synthetic and cannot support strict features")
-                    _validate_capture_evidence(session, source_record, capture_evidence)
-                    verified_capture_references.add(key)
+                capture_id = capture_evidence.get("capture_id")
+                if not isinstance(capture_id, str):
+                    raise ValueError("capture evidence requires capture_id")
+                key = (source_record_id, capture_id)
+                if key in verified_capture_references:
+                    continue
+                source_record = session.get(SourceRecord, UUID(source_record_id))
+                if source_record is None:
+                    raise ValueError(f"capture evidence source_record_id {source_record_id} does not exist")
+                if mode is PredictionMode.STRICT_PRE_MATCH and AsOfSelectionService.is_synthetic_source_record(source_record):
+                    raise ValueError(f"source_record_id {source_record_id} is synthetic and cannot support strict features")
+                _validate_capture_evidence(session, source_record, capture_evidence)
+                verified_capture_references.add(key)
 
     for observation_id, item in finality_by_id.items():
         try:
@@ -1709,9 +1753,10 @@ def persist_linked_records(
     for canonical_id, group in matched_groups.items():
         sources = {str(row.get("source") or "").strip() for row in group}
         sources.discard("")
-        if len(sources) < 2:
+        existing_match = session.get(Match, UUID(canonical_id))
+        if len(sources) < 2 and existing_match is None:
             raise ValueError(
-                f"canonical match {canonical_id} is marked matched without two independent sources"
+                f"new canonical match {canonical_id} requires two independent sources"
             )
         event_time = event_times.get(canonical_id)
         if event_time is None:
@@ -1728,9 +1773,19 @@ def persist_linked_records(
             raise ValueError(f"canonical match {canonical_id} is missing required match fields")
         match_id = UUID(canonical_id)
         completed = all(
-            row.get("home_goals") is not None and row.get("away_goals") is not None
+            _goal_value(row.get("home_goals")) is not None
+            and _goal_value(row.get("away_goals")) is not None
             for row in group
         )
+        if existing_match is not None:
+            if (
+                existing_match.league != str(first["league"])
+                or existing_match.season != str(first["season"])
+                or existing_match.home_team.strip().lower() != str(first["home_team"]).strip().lower()
+                or existing_match.away_team.strip().lower() != str(first["away_team"]).strip().lower()
+            ):
+                raise ValueError(f"canonical match {canonical_id} conflicts with its existing identity")
+            continue
         prepared_matches[match_id] = Match(
             match_id=match_id,
             sport="football",
@@ -1826,6 +1881,14 @@ def persist_linked_records(
         source_record_id = uuid5(NAMESPACE_URL, f"{source}:{stored_source_id}:{revision}")
         existing_record = source_repository.find_identity(source, stored_source_id, revision)
         if existing_record is not None:
+            if (
+                existing_record.raw_reference != source_fields["raw_reference"]
+                and _reference_without_team_normalization(existing_record.raw_reference)
+                == _reference_without_team_normalization(source_fields["raw_reference"])
+            ):
+                # Alias resolution is adapter enrichment, not a provider update.
+                # Preserve the immutable stored reference rather than rewriting it.
+                source_fields["raw_reference"] = existing_record.raw_reference
             for field_name, expected_value in source_fields.items():
                 if getattr(existing_record, field_name) != expected_value:
                     raise ValueError(
@@ -1888,29 +1951,53 @@ def persist_linked_records(
             _validate_finality_declaration(row.get("result_finality"), finality)
             result_data["result_finality"] = finality
             result_data["observation_time_evidence"] = capture_observation_time(batch_time)
-            existing_observations = (
-                observation
-                for observation in session.scalars(
-                    select(ResultObservation).where(
-                        ResultObservation.source_record_id == source_record_id
-                    )
+            session.flush()
+            logical_source_record_ids = [
+                candidate.source_record_id
+                for candidate in session.scalars(select(SourceRecord).where(
+                    SourceRecord.match_id == linked_match_id,
+                    SourceRecord.source == source,
+                ))
+                if isinstance(candidate, SourceRecord) and candidate.source_id == source_id
+            ]
+            prior_observations = list(session.scalars(
+                select(ResultObservation)
+                .where(ResultObservation.source_record_id.in_(logical_source_record_ids))
+                .order_by(ResultObservation.observed_at, ResultObservation.result_observation_id)
+            )) if logical_source_record_ids else []
+            prior_observations.extend(session.scalars(
+                select(ResultObservation).where(
+                    ResultObservation.source_record_id == source_record_id
                 )
-                if observation.source_record_id == source_record_id
+            ))
+            prior_observations.sort(
+                key=lambda item: (item.observed_at, str(item.result_observation_id))
             )
-            if any(
-                _result_payload_without_capture_time(observation.result_data)
-                != _result_payload_without_capture_time(result_data)
-                and not (
-                    observation.result_data.get("home_goals") == home_goals
-                    and observation.result_data.get("away_goals") == away_goals
-                    and observation.result_data.get("result_finality") is None
+            prior_observation = prior_observations[-1] if prior_observations else None
+            supersedes_observation_id = None
+            if prior_observation is not None:
+                previous_facts = _result_fact_values(prior_observation.result_data)
+                current_facts = _result_fact_values(result_data)
+                facts_changed = any(
+                    key not in previous_facts or previous_facts[key] != value
+                    for key, value in current_facts.items()
                 )
-                for observation in existing_observations
-            ):
-                raise ValueError(
-                    f"source record {source}:{source_id} revision {revision} has conflicting result data; "
-                    "provider updates require a new source_revision"
+                if prior_observation.source_record_id == source_record_id and facts_changed:
+                    raise ValueError(
+                        f"source record {source}:{source_id} revision {revision} has conflicting result data; "
+                        "provider updates require a new source_revision"
+                    )
+                previous_finality = prior_observation.result_data.get("result_finality")
+                previous_time = prior_observation.result_data.get("observation_time_evidence")
+                prior_is_verified_final = (
+                    is_evidence_dict(previous_finality)
+                    and previous_finality.get("status") == "final"
+                    and is_evidence_dict(previous_time)
+                    and previous_time.get("status") == "verified"
                 )
+                if not facts_changed and prior_is_verified_final:
+                    continue
+                supersedes_observation_id = prior_observation.result_observation_id
             observation_id = uuid5(
                 NAMESPACE_URL,
                 f"result:{source}:{stored_source_id}:{revision}:{home_goals}:{away_goals}",
@@ -1924,6 +2011,7 @@ def persist_linked_records(
                         result_data=result_data,
                         observed_at=batch_time,
                         observation_status="observed",
+                        supersedes_observation_id=supersedes_observation_id,
                     )
                 )
                 inserted_result_observations += 1

@@ -9,7 +9,7 @@ from src.ingestion.source_registry import (
     SourceRegistration,
     SourceRegistry,
 )
-from src.ingestion.registered_adapters import fdco_file_adapter
+from src.ingestion.registered_adapters import fdco_download_adapter, fdco_file_adapter
 
 
 NOW = datetime(2026, 12, 7, 12, tzinfo=timezone.utc)
@@ -39,6 +39,23 @@ def test_due_sources_respects_capture_interval_and_manual_only_sources(tmp_path)
     orchestrator.run_source("provider.comp", now=NOW)
     assert registry.due_sources(tmp_path, now=NOW + timedelta(minutes=59)) == ()
     assert [item.source_key for item in registry.due_sources(tmp_path, now=NOW + timedelta(hours=1))] == ["provider.comp"]
+
+
+def test_duplicate_snapshot_counts_as_success_until_capture_interval(tmp_path):
+    registry = SourceRegistry((registration(),))
+    orchestrator = CaptureOrchestrator(
+        registry,
+        tmp_path,
+        {"provider.comp": lambda: CaptureArtifact(b"unchanged snapshot", {})},
+    )
+    orchestrator.run_source("provider.comp", now=NOW)
+    duplicate = orchestrator.run_source("provider.comp", now=NOW + timedelta(minutes=1))
+
+    assert duplicate.status == "duplicate"
+    assert registry.due_sources(tmp_path, now=NOW + timedelta(minutes=59)) == ()
+    assert [item.source_key for item in registry.due_sources(tmp_path, now=NOW + timedelta(hours=1, minutes=1))] == [
+        "provider.comp"
+    ]
 
 
 def test_capture_manifest_verifies_and_duplicate_content_skips_persistence(tmp_path):
@@ -158,3 +175,48 @@ def test_existing_fdco_adapter_produces_capture_artifact_without_fabricated_avai
     assert len(artifact.records) == 1
     assert artifact.records[0]["source_available_ts"] is None
     assert len(artifact.lineage["source_record_ids"]) == 1
+
+
+def test_fdco_download_adapter_preserves_snapshot_and_http_headers_as_unverified(monkeypatch, tmp_path):
+    content = (
+        "Div,Date,Time,HomeTeam,AwayTeam,FTHG,FTAG,HTHG,HTAG,HC,AC,HY,AY,HR,AR\n"
+        "E0,07/12/2026,20:00,Arsenal,Chelsea,2,1,1,0,8,3,2,1,0,0\n"
+    ).encode("utf-8")
+    requested = {}
+
+    class Response:
+        headers = {"Last-Modified": "Fri, 04 Dec 2026 12:33:59 GMT", "ETag": '"fdco-revision"'}
+
+        def __init__(self):
+            self.content = content
+
+        def raise_for_status(self):
+            pass
+
+    def get(url, **kwargs):
+        requested.update(url=url, kwargs=kwargs)
+        return Response()
+
+    monkeypatch.setattr("src.ingestion.registered_adapters.requests.get", get)
+    artifact = fdco_download_adapter(
+        season="2026-27",
+        capture_root=tmp_path,
+    )()
+
+    record = artifact.records[0]
+    assert requested["url"] == "https://www.football-data.co.uk/mmz4281/2627/E0.csv"
+    assert artifact.content == content
+    assert artifact.metadata["http_last_modified_claim"] == Response.headers["Last-Modified"]
+    assert artifact.metadata["provider_publication_timestamp"] is None
+    assert artifact.metadata["http_header_timestamp_status"] == "unverified_metadata_only"
+    assert record["source_available_ts"] is None
+    assert record["availability_basis"] is None
+    assert record["fdco_stats"] == {
+        "fthg": 2, "ftag": 1, "hthg": 1, "htag": 0,
+        "hs": None, "as": None, "hst": None, "ast": None,
+        "hc": 8, "ac": 3, "hf": None, "af": None,
+        "hy": 2, "ay": 1, "hr": 0, "ar": 0,
+    }
+    evidence = json.loads(record["raw_reference"])["source_row_evidence"]
+    assert evidence["schedule_enrichment"]["values"][0]["revision"] == record["source_snapshot_id"]
+    assert evidence["revision"]["ordering_status"] == "unavailable"

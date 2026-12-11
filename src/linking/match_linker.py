@@ -246,6 +246,45 @@ def link_matches(matches_df: pd.DataFrame) -> pd.DataFrame:
 
     result = pd.DataFrame(results)
 
+    # Cancelled/postponed observations must not corroborate a playable fixture.
+    # If either provider says the fixture will not be played as scheduled, retain
+    # both observations but mark the whole candidate group unmatched.
+    if "provider_fixture_status" in result.columns:
+        terminal_statuses = {"cancelled", "canceled", "postponed", "suspended"}
+        status_series = (
+            result["provider_fixture_status"].fillna("").astype(str).str.casefold()
+        )
+        affected_ids = {
+            str(value)
+            for value in result.loc[
+                status_series.isin(terminal_statuses), "canonical_match_id"
+            ].dropna()
+            if str(value)
+        }
+        affected = status_series.isin(terminal_statuses)
+        if affected_ids:
+            affected = affected | result["canonical_match_id"].astype(str).isin(affected_ids)
+        if affected.any():
+            result.loc[affected, "match_status"] = "unmatched"
+            result.loc[affected, "match_confidence"] = 0.0
+            result.loc[affected, "matching_reason"] = "cancelled_or_postponed"
+
+    # Conservative, backward-compatible conflict diagnostics. Existing
+    # matching_reason values are unchanged; conflict_class only classifies
+    # non-matched outcomes for reporting and alerting.
+    conflict_classes = {
+        "conflicting_times": "conflicting_kickoff",
+        "conflicting_competitions": "conflicting_competition",
+        "cancelled_or_postponed": "cancelled_or_postponed",
+        "no_independent_source_candidate": "insufficient_identity",
+        "multiple_date_candidates": "ambiguous_identity",
+        "no_date_info": "ambiguous_identity",
+        "no_candidates": "ambiguous_identity",
+    }
+    result["conflict_class"] = result["matching_reason"].map(conflict_classes).where(
+        result["match_status"].isin({"unmatched", "ambiguous"}), None
+    )
+
     # produce CSV reports
     out_dir = Path('data/processed')
     out_dir.mkdir(parents=True, exist_ok=True)

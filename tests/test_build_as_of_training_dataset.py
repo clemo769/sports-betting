@@ -178,6 +178,91 @@ def test_target_metadata_can_be_resolved_retrospectively():
     assert int(target_row["label_value"]) in {0, 1}
 
 
+def test_training_label_retains_schedule_revision_after_prediction_cutoff():
+    target_event = datetime(2025, 1, 1, 11, 0, tzinfo=timezone.utc)
+    revised_event = datetime(2025, 1, 1, 12, 0, tzinfo=timezone.utc)
+    target_match = make_match("TeamA", "TeamB", target_event)
+    target_match.match_id = uuid5(NAMESPACE_URL, "target-rescheduled-training-test")
+    history = make_match("TeamA", "TeamC", datetime(2024, 12, 2, 15, 0, tzinfo=timezone.utc))
+    history.match_id = uuid5(NAMESPACE_URL, "history-rescheduled-training-test")
+
+    original_schedule = make_source_record(
+        target_match,
+        available_at=datetime(2024, 12, 30, 9, 0, tzinfo=timezone.utc),
+        source_id="fixture:original-schedule",
+        source_record_id=uuid5(NAMESPACE_URL, "original-schedule"),
+    )
+    revised_schedule = make_source_record(
+        target_match,
+        available_at=datetime(2025, 1, 1, 10, 30, tzinfo=timezone.utc),
+        source_id="fixture:revised-schedule",
+        source_record_id=uuid5(NAMESPACE_URL, "revised-schedule"),
+    )
+    for record, revision, kickoff in (
+        (original_schedule, "snapshot-original", target_event),
+        (revised_schedule, "snapshot-revised", revised_event),
+    ):
+        reference = json.loads(record.raw_reference)
+        reference["source_row_evidence"]["schedule_enrichment"] = {
+            "availability_status": "unknown",
+            "content_hash": revision,
+            "values": [{
+                "revision": revision,
+                "kickoff_utc": kickoff.isoformat(),
+                "home_team": "TeamA",
+                "away_team": "TeamB",
+            }],
+        }
+        record.raw_reference = json.dumps(reference, sort_keys=True)
+
+    history_source = make_source_record(
+        history,
+        available_at=datetime(2024, 12, 10, 12, 0, tzinfo=timezone.utc),
+        source_id="fixture:history-rescheduled-training",
+        source_record_id=uuid5(NAMESPACE_URL, "history-rescheduled-training"),
+    )
+    history_observation = make_observation(
+        history,
+        history_source,
+        2,
+        1,
+        observed_at=datetime(2024, 12, 2, 18, 0, tzinfo=timezone.utc),
+    )
+    target_label_source = make_source_record(
+        target_match,
+        available_at=datetime(2025, 1, 1, 14, 0, tzinfo=timezone.utc),
+        source_id="fixture:rescheduled-target-label",
+        source_record_id=uuid5(NAMESPACE_URL, "rescheduled-target-label"),
+    )
+    target_label_observation = make_observation(
+        target_match,
+        target_label_source,
+        2,
+        1,
+        observed_at=datetime(2025, 1, 1, 14, 30, tzinfo=timezone.utc),
+    )
+    sources = [
+        (original_schedule, target_match),
+        (revised_schedule, target_match),
+        (history_source, history),
+        (target_label_source, target_match),
+    ]
+    observations = [
+        (history_observation, history),
+        (target_label_observation, target_match),
+    ]
+    cutoff = datetime(2025, 1, 1, 10, 0, tzinfo=timezone.utc)
+    label_cutoff = datetime(2025, 1, 1, 16, 0, tzinfo=timezone.utc)
+    service = _build_service_with_targets(target_match, sources, observations)
+
+    dataset = _build_training_dataset(target_match, service, cutoff, label_cutoff)
+
+    assert len(dataset) == 1
+    evidence = json.loads(dataset.iloc[0]["label_evidence_json"])
+    assert evidence["scheduled_event_time_at_prediction_cutoff"] == target_event.isoformat()
+    assert evidence["scheduled_event_time_at_label_cutoff"] == revised_event.isoformat()
+
+
 def test_nan_values_for_home_goals_away_goals_in_target_row():
     """Verify target result fields (home_goals/away_goals) are excluded from feature matrix."""
     target_match = make_match("TeamA", "TeamB", datetime(2025, 1, 1, 15, 0, tzinfo=timezone.utc))

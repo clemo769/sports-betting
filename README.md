@@ -51,6 +51,16 @@ manifest and snapshot hashes. Successful persistence alone does not establish
 availability unless the registration explicitly declares the first-observed
 capture capability.
 
+The authenticated football-data.org v4 Premier League capture is registered as
+`football-data.org.premier-league` and is enabled only when
+`FOOTBALL_DATA_ORG_TOKEN` is set. It preserves the provider match ID
+(`id`), UTC kickoff (`utcDate`), data-change bound (`lastUpdated`), the exact
+provider payload, and the result-finality contract over `status` and
+`score.fullTime.*`. Without the token the source is disabled and no request is
+made; the token is never logged or persisted. See
+`docs/providers/football_data_org.md` for capability, licensing, and operational
+details.
+
 1. Start the read-only API (PostgreSQL must be running and `.env` configured):
 
 ```powershell

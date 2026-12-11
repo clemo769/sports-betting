@@ -13,7 +13,7 @@ from scripts.generate_venue_metadata import generate_venue_metadata
 from scripts.parse_fdco_csv import parse as parse_fdco
 from src.ingestion.openfootball_capture import capture_openfootball_snapshot
 from src.source_evidence import canonical_content_sha256
-from src.temporal import resolve_local_event_time, resolve_venue_timezone
+from src.temporal import resolve_competition_timezone, resolve_local_event_time, resolve_venue_timezone
 
 
 def test_premier_league_uses_historical_london_zone_with_explicit_venue_evidence():
@@ -57,6 +57,13 @@ def test_timezone_is_unresolved_without_venue_evidence():
         league="premier-league",
         venue_name="Unverified Ground",
     ) == (None, "missing_venue_timezone")
+    assert resolve_competition_timezone(league="premier-league") == (
+        "Europe/London",
+        "premier_league_competition_timezone",
+    )
+    assert resolve_competition_timezone(
+        league="premier-league", venue_country="France"
+    ) == (None, "competition_timezone_unavailable")
     assert resolve_venue_timezone(
         league="championship",
         venue_name="Ground",
@@ -413,10 +420,10 @@ def test_openfootball_preserves_raw_event_and_snapshot_provenance(monkeypatch, t
         "github:openfootball/football.json:2023-24/en.1.json@abc123"
     )
     assert first["source_snapshot_sha256"] == hashlib.sha256(snapshot_bytes).hexdigest()
-    assert pd.isna(second["match_date_utc"])
-    assert pd.isna(second["source_event_ts"])
+    assert second["match_date_utc"] == "2024-01-16T20:00:00+00:00"
+    assert second["source_event_ts"] == "2024-01-16T20:00:00+00:00"
     unresolved_path = tmp_path / "unresolved_event_times_openfootball_premier-league_202324.csv"
-    assert len(pd.read_csv(unresolved_path)) == 1
+    assert len(pd.read_csv(unresolved_path)) == 0
 
     raw_reference = json.loads(first["raw_reference"])
     assert raw_reference["source_commit_sha"] == "abc123"
@@ -436,6 +443,57 @@ def test_openfootball_preserves_raw_event_and_snapshot_provenance(monkeypatch, t
     assert evidence["identity"]["provider_logical_record_id"] is None
     assert ast.literal_eval(first["result_finality"])["status"] == "final"
     assert ast.literal_eval(second["result_finality"])["status"] == "unknown"
+
+
+def test_openfootball_non_object_score_is_unknown_and_schedule_revision_is_retained(monkeypatch, tmp_path):
+    payload = {
+        "matches": [{
+            "date": "2026-12-10",
+            "time": "20:00",
+            "team1": "Arsenal",
+            "team2": "Chelsea",
+            "score": [1, 0],
+        }]
+    }
+    snapshot_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+    class Response:
+        def __init__(self, value, content=b""):
+            self.value = value
+            self.content = content
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self.value
+
+    def get(url, **_kwargs):
+        if "api.github.com" in url:
+            return Response([{
+                "sha": "schedule-commit",
+                "commit": {"committer": {"date": "2026-12-07T05:00:00Z"}},
+            }])
+        return Response(payload, snapshot_bytes)
+
+    monkeypatch.setattr("scripts.fetch_openfootball.requests.get", get)
+
+    output = fetch_matches("2026-27", "premier-league", tmp_path)
+    row = pd.read_csv(output).iloc[0]
+    reference = json.loads(row["raw_reference"])
+    evidence = reference["source_row_evidence"]
+
+    assert pd.isna(row["home_goals"])
+    assert pd.isna(row["away_goals"])
+    assert pd.isna(row["half_time_home_goals"])
+    assert row["match_date_utc"] == "2026-12-10T20:00:00+00:00"
+    assert ast.literal_eval(row["result_finality"])["status"] == "unknown"
+    assert evidence["schedule_enrichment"]["values"] == [{
+        "revision": "schedule-commit",
+        "kickoff_utc": "2026-12-10T20:00:00+00:00",
+        "home_team": "Arsenal",
+        "away_team": "Chelsea",
+    }]
 
 
 @pytest.mark.parametrize(

@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import pandas as pd
@@ -11,7 +12,13 @@ from src.db.match_metadata import source_record_metadata
 from src.db.models import Match, ResultObservation, SourceRecord
 from src.db.result_finality import capture_observation_time, derive_provider_result_finality
 from src.features.feature_builder import build_as_of_features
-from src.features.training_data import build_as_of_training_dataset, validate_training_dataset
+from src.features.prospective_training import feature_row_from_snapshot
+from src.features.training_data import (
+    TRAINING_FEATURE_COLUMNS,
+    build_as_of_training_dataset,
+    validate_training_dataset,
+)
+from scripts.snapshot_prematch_features import build_snapshot_payload
 from src.models.train_baseline import (
     load_strict_training_dataset,
     prepare_training_data,
@@ -222,7 +229,7 @@ def generate(targets, source_rows, observation_rows, cutoffs, mode=PredictionMod
     ).set_index("match_id")
 
 
-def training_fixture(include_target_label=True):
+def training_fixture(include_target_label=True, with_parts=False):
     target = make_match("Arsenal", "Chelsea", TARGET_EVENT, status="scheduled")
     target.match_id = uuid5(NAMESPACE_URL, "training-fixture:target")
     historical = make_match("Arsenal", "Burnley", HISTORY_EVENT)
@@ -305,6 +312,8 @@ def training_fixture(include_target_label=True):
         schema_version="feature-schema-v1",
         feature_generation_version="test-build",
     )
+    if with_parts:
+        return dataset, selector, target, label_cutoff
     return dataset
 
 
@@ -329,6 +338,123 @@ def test_training_dataset_requires_and_preserves_feature_and_label_evidence(tmp_
     assert str(uuid5(NAMESPACE_URL, "training-fixture:history-late-revision")) not in (
         feature_reference["source_record_ids"]
     )
+
+
+def test_feature_snapshot_combines_with_verified_label_into_same_training_example():
+    dataset, selector, target, label_cutoff = training_fixture(with_parts=True)
+    original = dataset.iloc[0].to_dict()
+    snapshot = SimpleNamespace(
+        feature_set_id=uuid4(),
+        match_id=target.match_id,
+        prediction_mode=PredictionMode.STRICT_PRE_MATCH.value,
+        prediction_cutoff=datetime.fromisoformat(original["prediction_cutoff"]),
+        scheduled_event_time_at_cutoff=datetime.fromisoformat(original["scheduled_event_time"]),
+        feature_version=original["feature_version"],
+        schema_version=original["schema_version"],
+        feature_generation_version=original["feature_generation_version"],
+        feature_payload={
+            "features": {
+                name: (original[name] if original[name] is not None else 0.0)
+                for name in TRAINING_FEATURE_COLUMNS
+            }
+        },
+        source_data_reference=json.loads(original["source_data_reference_json"]),
+    )
+    feature_row = feature_row_from_snapshot(snapshot)
+    result = build_as_of_training_dataset(
+        [target],
+        as_of_selector=selector,
+        prediction_cutoffs={target.match_id: snapshot.prediction_cutoff},
+        label_cutoff=label_cutoff,
+        feature_version=snapshot.feature_version,
+        schema_version=snapshot.schema_version,
+        feature_generation_version=snapshot.feature_generation_version,
+        feature_rows={str(target.match_id): feature_row},
+    )
+    validated = validate_training_dataset(result)
+    assert len(validated) == 1
+    assert validated.iloc[0]["feature_set_id"] == str(snapshot.feature_set_id)
+    assert len(validated.iloc[0]["training_example_sha256"]) == 64
+    assert validated.iloc[0]["label_value"] == original["label_value"]
+    assert json.loads(validated.iloc[0]["source_record_ids_json"]) == json.loads(
+        original["source_record_ids_json"]
+    )
+
+
+def test_prematch_snapshot_payload_is_deterministic_and_kickoff_scoped():
+    target = make_match("Arsenal", "Chelsea", TARGET_EVENT, status="scheduled")
+    target.match_id = uuid5(NAMESPACE_URL, "snapshot-fixture:target")
+    source_rows = []
+    observations = []
+    target_source = make_source_record(
+        target,
+        available_at=CUTOFF,
+        source_id="snapshot-fixture:target-schedule",
+        source_record_id=uuid5(NAMESPACE_URL, "snapshot-fixture:target-schedule"),
+    )
+    source_rows.append((target_source, target))
+    history_specs = [
+        ("Arsenal", "Burnley", "home", 0),
+        ("Arsenal", "Fulham", "home", 1),
+        ("Arsenal", "Wolves", "home", 2),
+        ("Chelsea", "Everton", "away", 0),
+        ("Chelsea", "Leeds United", "away", 1),
+        ("Chelsea", "Sunderland", "away", 2),
+    ]
+    for home, away, side, index in history_specs:
+        history = make_match(home, away, HISTORY_EVENT - timedelta(days=index + 1))
+        history.match_id = uuid5(
+            NAMESPACE_URL, f"snapshot-fixture:{side}-history:{index}"
+        )
+        history_source = make_source_record(
+            history,
+            available_at=CUTOFF - timedelta(days=3),
+            source_id=f"snapshot-fixture:{side}-result:{index}",
+            source_record_id=uuid5(
+                NAMESPACE_URL, f"snapshot-fixture:{side}-result:{index}"
+            ),
+        )
+        observation = make_observation(
+            history,
+            history_source,
+            3 if side == "home" else 2,
+            index % 2,
+            observed_at=CUTOFF - timedelta(days=3) + timedelta(hours=2),
+        )
+        source_rows.append((history_source, history))
+        observations.append((observation, history))
+    selector = AsOfSelectionService(FakeAsOfRepository(
+        [target], source_rows, observations
+    ))
+    kwargs = {
+        "selector": selector,
+        "cutoff_offset_seconds": int((TARGET_EVENT - CUTOFF).total_seconds()),
+        "feature_version": "elo-form-v1",
+        "schema_version": "feature-schema-v1",
+        "feature_generation_version": "snapshot-test",
+    }
+    first = build_snapshot_payload(target, **kwargs)
+    second = build_snapshot_payload(target, **kwargs)
+
+    assert first["feature_set_id"] == second["feature_set_id"]
+    assert first["prediction_cutoff"] == CUTOFF
+    assert first["scheduled_event_time_at_cutoff"] == TARGET_EVENT
+    assert first["source_data_reference"]["snapshot_id"].startswith("asof-selection-sha256:")
+    assert first["feature_payload"]["features"] == second["feature_payload"]["features"]
+    assert all(
+        value is not None
+        for value in first["feature_payload"]["features"].values()
+    )
+    required_markets = {
+        "market_1_ou_25",
+        "market_2_1x2",
+        "market_3_btts",
+        "market_4_corners_ou_85",
+        "market_5_corners_ou_95",
+        "market_6_cards_unweighted_ou_35",
+        "market_7_cards_weighted_ou_35",
+    }
+    assert required_markets.issubset(set(first["feature_payload"]["applicable_markets"]))
 
 
 def test_changed_training_feature_invalidates_the_example_identity():
@@ -486,6 +612,166 @@ def test_strict_features_exclude_unknown_availability_and_research_marks_it():
     assert strict_source_reference["snapshot_id"].startswith("asof-selection-sha256:")
     assert strict_source_reference["source_record_ids"] == []
     assert retrospective_source_reference["source_record_ids"] == [str(unknown_source.source_record_id)]
+
+
+def test_invalid_historical_availability_is_record_scoped_and_does_not_poison_valid_features():
+    target = make_match("Arsenal", "Chelsea", TARGET_EVENT, status="scheduled")
+    valid_history = make_match("Arsenal", "Burnley", HISTORY_EVENT)
+    invalid_history = make_match("Everton", "Fulham", HISTORY_EVENT + timedelta(days=1))
+    valid_source = make_source_record(
+        valid_history, available_at=CUTOFF - timedelta(minutes=2)
+    )
+    valid_observation = make_observation(
+        valid_history, valid_source, 3, 0, observed_at=CUTOFF - timedelta(minutes=1)
+    )
+    invalid_source = make_source_record(
+        invalid_history,
+        available_at=CUTOFF - timedelta(minutes=2),
+        basis="snapshot",
+    )
+    invalid_observation = make_observation(
+        invalid_history, invalid_source, 2, 1, observed_at=CUTOFF - timedelta(minutes=1)
+    )
+
+    row = generate(
+        [target],
+        [(valid_source, valid_history), (invalid_source, invalid_history)],
+        [(valid_observation, valid_history), (invalid_observation, invalid_history)],
+        {str(target.match_id): CUTOFF},
+    ).loc[str(target.match_id)]
+
+    source_ids = set(json.loads(row["source_record_ids_json"]))
+    observation_ids = set(json.loads(row["result_observation_ids_json"]))
+    excluded = {
+        item["source_record_id"]: item["reason"]
+        for item in json.loads(row["excluded_source_records_json"])
+    }
+    issues = json.loads(row["unresolved_temporal_issues_json"])
+
+    assert str(valid_source.source_record_id) in source_ids
+    assert str(invalid_source.source_record_id) not in source_ids
+    assert str(valid_observation.result_observation_id) in observation_ids
+    assert str(invalid_observation.result_observation_id) not in observation_ids
+    assert excluded[str(invalid_source.source_record_id)] == "invalid_availability_evidence"
+    invalid_issue = next(
+        issue for issue in issues
+        if issue["source_record_id"] == str(invalid_source.source_record_id)
+        and issue["code"] == "invalid_availability_evidence"
+    )
+    assert invalid_issue["scope"] == "record"
+
+
+def test_invalid_target_availability_does_not_disqualify_valid_target_evidence():
+    target = make_match("Arsenal", "Chelsea", TARGET_EVENT, status="scheduled")
+    valid_target_source = make_source_record(
+        target, available_at=CUTOFF - timedelta(minutes=5)
+    )
+    invalid_target_source = make_source_record(
+        target, available_at=CUTOFF - timedelta(minutes=5), basis="snapshot"
+    )
+
+    row = generate(
+        [target],
+        [(valid_target_source, target), (invalid_target_source, target)],
+        [],
+        {str(target.match_id): CUTOFF},
+    ).loc[str(target.match_id)]
+
+    excluded = {
+        item["source_record_id"]: item["reason"]
+        for item in json.loads(row["excluded_source_records_json"])
+    }
+    metadata = json.loads(row["target_match_metadata_json"])
+    assert row["scheduled_event_time"] == TARGET_EVENT.isoformat()
+    assert excluded[str(invalid_target_source.source_record_id)] == "invalid_availability_evidence"
+    assert {
+        evidence["source_record_id"]
+        for evidence in metadata["fields"]["scheduled_event_time"]["evidence"]
+    } == {str(valid_target_source.source_record_id)}
+
+
+def test_matching_scores_with_different_auxiliary_stats_do_not_conflict():
+    target = make_match("Arsenal", "Chelsea", TARGET_EVENT, status="scheduled")
+    historical = make_match("Arsenal", "Burnley", HISTORY_EVENT)
+    score_source = make_source_record(historical, available_at=CUTOFF - timedelta(minutes=2))
+    stats_source = make_source_record(historical, available_at=CUTOFF - timedelta(minutes=2))
+    score_observation = make_observation(
+        historical, score_source, 2, 1, observed_at=CUTOFF - timedelta(minutes=1)
+    )
+    stats_observation = make_observation(
+        historical, stats_source, 2, 1, observed_at=CUTOFF - timedelta(minutes=1)
+    )
+    stats_observation.result_data["fdco_stats"] = {
+        "hthg": 1, "htag": 0, "hc": 7, "ac": 3, "hy": 2, "ay": 1, "hr": 0, "ar": 0,
+    }
+
+    row = generate(
+        [target],
+        [(score_source, historical), (stats_source, historical)],
+        [(score_observation, historical), (stats_observation, historical)],
+        {str(target.match_id): CUTOFF},
+    ).loc[str(target.match_id)]
+
+    issues = json.loads(row["unresolved_temporal_issues_json"])
+    assert not any(issue["code"] == "conflicting_active_results" for issue in issues)
+    assert set(json.loads(row["result_observation_ids_json"])) == {
+        str(score_observation.result_observation_id),
+        str(stats_observation.result_observation_id),
+    }
+
+
+def test_conflicting_final_scores_still_block_feature_generation():
+    target = make_match("Arsenal", "Chelsea", TARGET_EVENT, status="scheduled")
+    historical = make_match("Arsenal", "Burnley", HISTORY_EVENT)
+    first_source = make_source_record(historical, available_at=CUTOFF - timedelta(minutes=2))
+    second_source = make_source_record(historical, available_at=CUTOFF - timedelta(minutes=2))
+    first_observation = make_observation(
+        historical, first_source, 2, 1, observed_at=CUTOFF - timedelta(minutes=1)
+    )
+    second_observation = make_observation(
+        historical, second_source, 2, 0, observed_at=CUTOFF - timedelta(minutes=1)
+    )
+
+    with pytest.raises(ValueError, match="conflicting_active_results"):
+        generate(
+            [target],
+            [(first_source, historical), (second_source, historical)],
+            [(first_observation, historical), (second_observation, historical)],
+            {str(target.match_id): CUTOFF},
+        )
+
+
+def test_result_observed_after_early_cutoff_is_eligible_at_later_pre_match_cutoff():
+    target = make_match("Arsenal", "Chelsea", TARGET_EVENT, status="scheduled")
+    historical = make_match("Arsenal", "Burnley", HISTORY_EVENT)
+    source = make_source_record(historical, available_at=CUTOFF - timedelta(minutes=2))
+    observation = make_observation(
+        historical,
+        source,
+        3,
+        0,
+        observed_at=CUTOFF + timedelta(minutes=30),
+    )
+    late_cutoff = TARGET_EVENT - timedelta(seconds=1)
+
+    early_row = generate(
+        [target],
+        [(source, historical)],
+        [(observation, historical)],
+        {str(target.match_id): CUTOFF},
+    ).loc[str(target.match_id)]
+    late_row = generate(
+        [target],
+        [(source, historical)],
+        [(observation, historical)],
+        {str(target.match_id): late_cutoff},
+    ).loc[str(target.match_id)]
+
+    assert json.loads(early_row["result_observation_ids_json"]) == []
+    assert json.loads(late_row["result_observation_ids_json"]) == [
+        str(observation.result_observation_id)
+    ]
+    assert late_row["home_elo"] > 1500.0
 
 
 def test_source_arriving_after_cutoff_cannot_change_strict_features():
@@ -739,8 +1025,7 @@ def test_missing_schedule_venue_timezone_and_status_remain_unresolved():
     assert values["venue_name"] == (None, "unknown_availability")
     assert values["venue_timezone"] == (None, "unknown_availability")
     assert values["match_status"] == (None, "unresolved")
-    assert values["home_team_canonical_name"][0] is None
-    assert values["home_team_canonical_name"][1] == "source_name_only"
+    assert values["home_team_canonical_name"] == ("Arsenal", "mapped_with_versioned_aliases")
 
 
 def test_team_identity_evidence_records_alias_map_version_and_digest():
@@ -751,10 +1036,40 @@ def test_team_identity_evidence_records_alias_map_version_and_digest():
     away_identity = evidence["team_identity"]["away"]
 
     assert values["home_team_canonical_name"] == ("Manchester United", "mapped_with_versioned_aliases")
-    assert home_identity["mapping_version"] == "team-aliases-v1"
+    assert home_identity["mapping_version"] == "team-aliases-v2"
     assert len(home_identity["mapping_sha256"]) == 64
-    assert values["away_team_canonical_name"] == (None, "source_name_only")
+    assert values["away_team_canonical_name"] == ("Chelsea", "mapped_with_versioned_aliases")
     assert away_identity["source_name"] == "Chelsea"
+
+
+def test_old_source_row_alias_evidence_is_reconciled_deterministically():
+    historical = make_match("Ipswich", "Burnley", HISTORY_EVENT)
+    source = make_source_record(historical, available_at=CUTOFF)
+    reference = json.loads(source.raw_reference)
+    identity = reference["source_row_evidence"]["adapter_enrichment"]["team_identity"]["home"]
+    identity.update({
+        "source_name": "Ipswich",
+        "resolved_name": "Ipswich",
+        "resolution_status": "source_name_only",
+        "resolution_rule": "unchanged_unmapped_name",
+        "resolution_origin": "unchanged_unmapped_name",
+        "mapping_version": "team-aliases-v1",
+        "mapping_sha256": "a" * 64,
+    })
+    source.raw_reference = json.dumps(reference, sort_keys=True)
+
+    values, evidence = source_record_metadata(source, "verified")
+    reconciled = evidence["team_identity"]["home"]
+
+    assert values["home_team_canonical_name"] == (
+        "Ipswich Town",
+        "mapped_with_versioned_aliases",
+    )
+    assert reconciled["source_name"] == "Ipswich"
+    assert reconciled["resolved_name"] == "Ipswich Town"
+    assert reconciled["canonical_reconciliation"] == "current_alias_registry"
+    assert reconciled["stored_resolution_status"] == "source_name_only"
+    assert reconciled["stored_resolved_name"] == "Ipswich"
 
 
 def test_elo_and_last_three_form_use_only_selected_completed_results():

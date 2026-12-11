@@ -107,6 +107,25 @@ def _path_value(raw_content: Any, path: str) -> Any:
     return current
 
 
+def _resolve_contract_field(raw_content: Any, path: str) -> Any:
+    """Resolve a contract field path, supporting nested dotted keys case-insensitively."""
+    if not isinstance(path, str) or not path.strip():
+        return None
+    current = raw_content
+    for part in path.split("."):
+        if not is_evidence_dict(current):
+            return None
+        matched = None
+        for key, value in current.items():
+            if str(key).strip().casefold() == part.strip().casefold():
+                matched = value
+                break
+        if matched is None:
+            return None
+        current = matched
+    return current
+
+
 def _goal(value: Any) -> int | None:
     if isinstance(value, bool) or value is None:
         return None
@@ -202,7 +221,8 @@ def derive_provider_result_finality(
         )):
             raise ValueError("source result finality contract has incomplete field declarations")
         evidence_fields = [status_field, home_score_field, away_score_field]
-        if row_fields.get(status_field.strip().casefold()) != final_value:
+        status_value = _resolve_contract_field(raw_content, status_field.strip())
+        if status_value != final_value:
             return _finality_payload(
                 status="unknown",
                 reason="source_result_status_not_final",
@@ -213,8 +233,8 @@ def derive_provider_result_finality(
                 row_content_sha256=row_hash,
             )
         scores = (
-            _goal(row_fields.get(home_score_field.strip().casefold())),
-            _goal(row_fields.get(away_score_field.strip().casefold())),
+            _goal(_resolve_contract_field(raw_content, home_score_field.strip())),
+            _goal(_resolve_contract_field(raw_content, away_score_field.strip())),
         )
 
     if scores[0] is None or scores[1] is None:

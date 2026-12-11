@@ -268,7 +268,7 @@ def test_no_schedule_revision_keeps_resolution_and_team_identity_unchanged():
 
     assert values["home_team_canonical_name"][0] == "Manchester United"
     assert values["home_team_canonical_name"][1] == "mapped_with_versioned_aliases"
-    assert values["away_team_canonical_name"] == (None, "source_name_only")
+    assert values["away_team_canonical_name"] == ("Chelsea", "mapped_with_versioned_aliases")
     assert evidence["team_identity"]["home"]["source_name"] == "Manchester Utd"
     # schedule fields unresolved, no conflict, no spurious evidence:
     assert values["schedule_revision"] == (None, "unresolved")
@@ -294,6 +294,7 @@ def test_original_revision_selected_before_later_available():
     result = resolve_match_metadata(match.match_id, [(original, "verified")], prediction_cutoff=CUTOFF)
 
     assert result.field("scheduled_time").value == REV_1_KICKOFF
+    assert result.field("scheduled_event_time").value == REV_1_KICKOFF
     assert result.field("original_scheduled_time").value == REV_1_KICKOFF
     assert result.field("schedule_revision").value == "rev-1"
 
@@ -313,6 +314,7 @@ def test_revised_schedule_selected_after_verified_availability():
     )
 
     assert result.field("scheduled_time").value == REV_2_KICKOFF
+    assert result.field("scheduled_event_time").value == REV_2_KICKOFF
     assert result.field("original_scheduled_time").value == REV_1_KICKOFF
     assert result.field("schedule_revision").value == "rev-2"
 
@@ -332,6 +334,7 @@ def test_future_revision_excluded_at_cutoff():
 
     # Only the eligible original revision is visible at the cutoff.
     assert result.field("scheduled_time").value == REV_1_KICKOFF
+    assert result.field("scheduled_event_time").value == REV_1_KICKOFF
     assert result.field("schedule_revision").value == "rev-1"
 
 
@@ -395,10 +398,9 @@ def test_team_identity_preserved_with_revision_selection():
     assert result.home_team == "Manchester United"
     assert result.field("home_team_canonical_name").value == "Manchester United"
     assert result.field("home_team_canonical_name").status == "mapped_with_versioned_aliases"
-    # Away canonical name is source_name_only (None value), so the field is
-    # unresolved at the resolver layer and the team property falls back to source name.
+    # Both canonical names are now provided by the versioned alias registry.
     assert result.away_team == "Chelsea"
-    assert result.field("away_team_canonical_name").value is None
+    assert result.field("away_team_canonical_name").value == "Chelsea"
     # Schedule selection still applies.
     assert result.field("scheduled_time").value == REV_2_KICKOFF
     assert result.field("schedule_revision").value == "rev-2"

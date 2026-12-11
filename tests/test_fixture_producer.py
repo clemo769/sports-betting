@@ -140,7 +140,7 @@ def test_schedule_enrichment_written_at_top_level_and_readable(tmp_path):
     assert is_evidence_list(schedule["values"])
     assert len(schedule["values"]) == 1
     revision_item = schedule["values"][0]
-    assert revision_item["revision"] == 1
+    assert revision_item["revision"] == records[0]["source_snapshot_id"]
     assert revision_item["kickoff_utc"] == EXPECTED_KICKOFF_UTC.isoformat()
     assert revision_item["home_team"] == "Man Utd"
     assert revision_item["away_team"] == "Man City"
@@ -157,7 +157,7 @@ def test_source_record_metadata_reads_produced_schedule_enrichment(tmp_path):
 
     # Per-record extraction: schedule_revision/scheduled_time come from the
     # TOP-LEVEL schedule_enrichment, exactly as the Request-1 parser extension reads.
-    assert values["schedule_revision"] == ("1", "source_row_evidence")
+    assert values["schedule_revision"] == (records[0]["source_snapshot_id"], "source_row_evidence")
     assert values["schedule_revision_status"] == ("source_row_evidence", "source_row_evidence")
     assert values["scheduled_time"] == (EXPECTED_KICKOFF_UTC, "source_row_evidence")
     assert values["original_scheduled_time"] == (EXPECTED_KICKOFF_UTC, "source_row_evidence")
@@ -422,9 +422,9 @@ def test_produced_row_matches_canonical_fixture_contract(tmp_path):
         "revision", "kickoff_utc", "home_team", "away_team",
     }
 
-    # Per-record extraction agrees with the Request-1 contract: numeric revision
-    # is stringified, scheduled_time is the resolved UTC kickoff.
-    assert produced_values["schedule_revision"] == ("1", "source_row_evidence")
+    # Per-record extraction retains the exact snapshot revision and UTC kickoff.
+    expected_revision = records[0]["source_snapshot_id"]
+    assert produced_values["schedule_revision"] == (expected_revision, "source_row_evidence")
     assert produced_values["scheduled_time"] == (EXPECTED_KICKOFF_UTC, "source_row_evidence")
     assert produced_values["scheduled_time"][0] == produced_values["original_scheduled_time"][0]
 

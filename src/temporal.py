@@ -82,6 +82,22 @@ def resolve_venue_timezone(
     return None, "missing_venue_timezone"
 
 
+def resolve_competition_timezone(
+    *,
+    league: str,
+    venue_country: str | None = None,
+) -> tuple[str | None, str]:
+    """Resolve a configured competition-local timezone when venue data is absent.
+
+    Premier League fixture local times use Europe/London. An explicit non-UK
+    venue country requires venue-specific timezone evidence instead.
+    """
+    country = str(venue_country or "").strip().casefold()
+    if league.strip().casefold() == "premier-league" and country in {"", "england", "wales"}:
+        return "Europe/London", "premier_league_competition_timezone"
+    return None, "competition_timezone_unavailable"
+
+
 def resolve_local_event_time(local_event_time: object, timezone_name: str) -> datetime:
     """Convert an unambiguous naive venue-local wall time to aware UTC."""
     if not isinstance(local_event_time, datetime):

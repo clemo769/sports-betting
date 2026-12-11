@@ -1,0 +1,107 @@
+name: Prospective data collection
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      season:
+        description: Premier League season, for example 2026-27
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prospective-data-collection
+  cancel-in-progress: false
+
+jobs:
+  capture:
+    runs-on: [self-hosted, linux, sports-predictions]
+    timeout-minutes: 120
+    steps:
+      - name: Checkout trusted branch
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install project dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Validate operational configuration
+        id: config
+        shell: bash
+        env:
+          SPORTS_PREDICTIONS_DATABASE_URL: ${{ secrets.SPORTS_PREDICTIONS_DATABASE_URL }}
+          SPORTS_CAPTURE_ROOT: ${{ vars.SPORTS_CAPTURE_ROOT }}
+        run: |
+          if [[ -z "$SPORTS_PREDICTIONS_DATABASE_URL" ]]; then
+            echo "::error::Configure the SPORTS_PREDICTIONS_DATABASE_URL repository secret."
+            exit 1
+          fi
+          if [[ -z "$SPORTS_CAPTURE_ROOT" ]]; then
+            echo "::error::Configure SPORTS_CAPTURE_ROOT as a durable path on the self-hosted runner."
+            exit 1
+          fi
+
+      - name: Capture due sources and link fixtures
+        id: collection
+        shell: bash
+        env:
+          SPORTS_PREDICTIONS_DATABASE_URL: ${{ secrets.SPORTS_PREDICTIONS_DATABASE_URL }}
+          SPORTS_CAPTURE_ROOT: ${{ vars.SPORTS_CAPTURE_ROOT }}
+          PREMIER_LEAGUE_SEASON: ${{ inputs.season || vars.PREMIER_LEAGUE_SEASON || '2026-27' }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FOOTBALL_DATA_ORG_TOKEN: ${{ secrets.FOOTBALL_DATA_ORG_TOKEN }}
+        run: >-
+          python -m scripts.manage_sources
+          --capture-root "$SPORTS_CAPTURE_ROOT"
+          --database-url "$SPORTS_PREDICTIONS_DATABASE_URL"
+          --season "$PREMIER_LEAGUE_SEASON"
+          --league premier-league
+          run-due
+
+      - name: Preserve strict pre-match feature snapshots
+        if: always() && steps.config.outcome == 'success'
+        shell: bash
+        env:
+          SPORTS_PREDICTIONS_DATABASE_URL: ${{ secrets.SPORTS_PREDICTIONS_DATABASE_URL }}
+          PREMIER_LEAGUE_SEASON: ${{ inputs.season || vars.PREMIER_LEAGUE_SEASON || '2026-27' }}
+        run: >-
+          python -m scripts.snapshot_prematch_features
+          --database-url "$SPORTS_PREDICTIONS_DATABASE_URL"
+          --league premier-league
+          --season "$PREMIER_LEAGUE_SEASON"
+
+      - name: Rebuild strict prospective training datasets
+        if: always() && steps.config.outcome == 'success'
+        shell: bash
+        env:
+          SPORTS_PREDICTIONS_DATABASE_URL: ${{ secrets.SPORTS_PREDICTIONS_DATABASE_URL }}
+          PREMIER_LEAGUE_SEASON: ${{ inputs.season || vars.PREMIER_LEAGUE_SEASON || '2026-27' }}
+        run: >-
+          python -m scripts.build_prospective_training_datasets
+          --database-url "$SPORTS_PREDICTIONS_DATABASE_URL"
+          --league premier-league
+          --season "$PREMIER_LEAGUE_SEASON"
+
+      - name: Report source health and strict readiness
+        if: always() && steps.config.outcome == 'success'
+        shell: bash
+        env:
+          SPORTS_PREDICTIONS_DATABASE_URL: ${{ secrets.SPORTS_PREDICTIONS_DATABASE_URL }}
+          PREMIER_LEAGUE_SEASON: ${{ inputs.season || vars.PREMIER_LEAGUE_SEASON || '2026-27' }}
+        run: >-
+          python -m scripts.report_prospective_health
+          --database-url "$SPORTS_PREDICTIONS_DATABASE_URL"
+          --league premier-league
+          --season "$PREMIER_LEAGUE_SEASON"

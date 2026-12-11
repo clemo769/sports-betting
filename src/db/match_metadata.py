@@ -13,6 +13,7 @@ from src.features.temporal_contract import (
     resolve_source_available_at,
     validate_timezone_aware_utc,
 )
+from src.normalization.team_aliases import team_identity_evidence
 from src.source_evidence import is_evidence_dict, is_evidence_list
 from src.temporal import resolve_local_event_time
 
@@ -154,6 +155,8 @@ def _team_field(
     raw: dict[str, Any],
     side: str,
     *source_names: str,
+    provider: str | None = None,
+    competition: str | None = None,
 ) -> tuple[Any | None, Any | None, str, dict[str, Any] | None]:
     adapter = evidence.get("adapter_enrichment")
     team_identity = adapter.get("team_identity") if is_evidence_dict(adapter) else None
@@ -172,6 +175,49 @@ def _team_field(
         source_name = _pick(raw, {}, *source_names)
     if canonical_name is None:
         status = "alias_resolution_unavailable"
+
+    # Immutable source-row evidence may have been generated with an older alias
+    # registry. Re-resolve only names whose stored evidence did not establish a
+    # canonical alias, using the current deterministic provider/competition scope.
+    # Original provider names and provider team IDs are preserved in the evidence.
+    if source_name is not None and (
+        canonical_name is None
+        or status in {"source_name_only", "alias_resolution_unavailable"}
+    ):
+        provider_team_id = (
+            identity_details.get("provider_team_id")
+            if is_evidence_dict(identity_details) else None
+        )
+        if competition is None and is_evidence_dict(identity_details):
+            competition = _nonempty(identity_details.get("competition"))
+        current_identity = team_identity_evidence(
+            source_name,
+            strip_fc_suffix=True,
+            provider=provider,
+            competition=competition,
+            provider_team_id=provider_team_id,
+        )
+        if current_identity.get("resolution_status") == "mapped_with_versioned_aliases":
+            reconciled = dict(identity_details) if is_evidence_dict(identity_details) else {}
+            reconciled.update({
+                "stored_resolution_status": status,
+                "stored_resolved_name": canonical_name,
+                "stored_mapping_version": reconciled.get("mapping_version"),
+                "stored_mapping_sha256": reconciled.get("mapping_sha256"),
+                "canonical_reconciliation": "current_alias_registry",
+            })
+            for key in (
+                "resolved_name",
+                "resolution_status",
+                "resolution_rule",
+                "resolution_origin",
+                "mapping_version",
+                "mapping_sha256",
+            ):
+                reconciled[key] = current_identity.get(key)
+            canonical_name = _nonempty(current_identity.get("resolved_name"))
+            status = str(current_identity["resolution_status"])
+            identity_details = reconciled
     return source_name, canonical_name, status, identity_details
 
 
@@ -235,10 +281,10 @@ def source_record_metadata(record: SourceRecord, availability_status: str) -> tu
     sidecar_unknown = bool(sidecar_values) and venue_enrichment.get("availability_status") != "verified"
 
     home_source, home_canonical, home_status, home_identity = _team_field(
-        evidence, raw, "home", "HomeTeam", "team1", "home_team"
+        evidence, raw, "home", "HomeTeam", "team1", "home_team", provider=record.source
     )
     away_source, away_canonical, away_status, away_identity = _team_field(
-        evidence, raw, "away", "AwayTeam", "team2", "away_team"
+        evidence, raw, "away", "AwayTeam", "team2", "away_team", provider=record.source
     )
     if home_status == "source_name_only":
         home_canonical = None
@@ -509,6 +555,7 @@ def resolve_match_metadata(
         fields["scheduled_time"] = _resolve_group(
             [(kickoff, evidence_ref) for kickoff, _, _, evidence_ref in latest_group]
         )
+        fields["scheduled_event_time"] = fields["scheduled_time"]
         fields["original_scheduled_time"] = _resolve_group(
             [(kickoff, evidence_ref) for kickoff, _, _, evidence_ref in groups[earliest_available_at]]
         )

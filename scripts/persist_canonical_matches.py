@@ -8,6 +8,7 @@ Usage:
   python scripts/persist_canonical_matches.py --input data/processed/matches_canonical.csv
 """
 import argparse
+import json
 import os
 from pathlib import Path
 from uuid import UUID, uuid5, NAMESPACE_URL
@@ -54,6 +55,61 @@ def load_canonical_matches(path: Path) -> list[dict]:
     else:
         raise ValueError(f"unsupported file type: {path}")
     return frame.to_dict(orient="records")
+
+
+FDCO_STAT_KEYS = ("hthg", "htag", "hc", "ac", "hy", "ay", "hr", "ar")
+
+
+def _json_object(value: object) -> dict:
+    if not value:
+        return {}
+    if isinstance(value, dict):
+        return value
+    try:
+        parsed = json.loads(str(value))
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _stat_number(value: object) -> int | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        number = float(text)
+    except (TypeError, ValueError):
+        return None
+    return int(number) if number >= 0 and number.is_integer() else None
+
+
+def _raw_content_values(raw_reference: object) -> dict[str, object]:
+    reference = _json_object(raw_reference)
+    evidence = reference.get("source_row_evidence")
+    row = evidence.get("row") if isinstance(evidence, dict) else None
+    raw = row.get("raw_content") if isinstance(row, dict) else None
+    if not isinstance(raw, dict):
+        return {}
+    columns = raw.get("columns")
+    values = raw.get("values")
+    if isinstance(columns, list) and isinstance(values, list) and len(columns) == len(values):
+        return {str(name).strip().casefold(): value for name, value in zip(columns, values)}
+    return {str(key).strip().casefold(): value for key, value in raw.items()}
+
+
+def extract_fdco_stats(row: dict) -> dict[str, int | None] | None:
+    """Return FDCO match statistics from the row or its persisted raw evidence."""
+    explicit = _json_object(row.get("fdco_stats"))
+    if explicit:
+        stats = {key: _stat_number(explicit.get(key)) for key in FDCO_STAT_KEYS}
+    else:
+        raw = _raw_content_values(row.get("raw_reference"))
+        stats = {key: _stat_number(raw.get(key)) for key in FDCO_STAT_KEYS}
+    if all(value is None for value in stats.values()):
+        return None
+    return stats
 
 
 def main() -> None:
@@ -190,6 +246,10 @@ def main() -> None:
                     raise ValueError(f"result observation for {source}:{source_id} was ingested before source_event_ts")
 
                 result_data = {"home_goals": home_goals, "away_goals": away_goals}
+                if source == "football-data.co.uk":
+                    fdco_stats = extract_fdco_stats(row)
+                    if fdco_stats is not None:
+                        result_data["fdco_stats"] = fdco_stats
 
                 # Derive finality from source record
                 existing_record = source_repo.find_identity(source, stored_source_id, revision)

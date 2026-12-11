@@ -1,7 +1,7 @@
 """Build and validate evidence-aware historical training datasets."""
 
 from collections.abc import Iterable, Mapping
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 from io import BytesIO
 import json
@@ -189,6 +189,7 @@ def build_as_of_training_dataset(
     feature_generation_version: str,
     market_key: str = "market_1_ou_25",
     handicap_line: float | None = None,
+    feature_rows: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> pd.DataFrame:
     """Build strict pre-match features with independently selected eligible labels."""
     label_cutoff_utc = _timestamp(label_cutoff, "label_cutoff")
@@ -210,17 +211,37 @@ def build_as_of_training_dataset(
     if market_definition.sport_code != sport_code:
         raise ValueError("market contract sport does not match training targets")
     label_market = LABEL_MARKET if market_key == "market_1_ou_25" else persisted_market_key
-    features = build_as_of_features(
-        targets,
-        as_of_selector=as_of_selector,
-        prediction_cutoffs=prediction_cutoffs,
-        prediction_mode=PredictionMode.STRICT_PRE_MATCH,
-        feature_version=feature_version,
-        schema_version=schema_version,
-        feature_generation_version=feature_generation_version,
-    )
-    features_by_id = {row["match_id"]: row for _, row in features.iterrows()}
     target_by_id = {str(target.match_id): target for target in targets}
+    if feature_rows is None:
+        features = build_as_of_features(
+            targets,
+            as_of_selector=as_of_selector,
+            prediction_cutoffs=prediction_cutoffs,
+            prediction_mode=PredictionMode.STRICT_PRE_MATCH,
+            feature_version=feature_version,
+            schema_version=schema_version,
+            feature_generation_version=feature_generation_version,
+        )
+        features_by_id = {row["match_id"]: row for _, row in features.iterrows()}
+    else:
+        features_by_id = {
+            str(match_id): dict(row) for match_id, row in feature_rows.items()
+        }
+        if set(features_by_id) != set(target_by_id):
+            raise ValueError("feature snapshots must cover exactly the target matches")
+        for match_id, feature_row in features_by_id.items():
+            if feature_row.get("prediction_mode") != PredictionMode.STRICT_PRE_MATCH.value:
+                raise ValueError(f"feature row {match_id} is not STRICT_PRE_MATCH")
+            row_cutoff = _timestamp(feature_row.get("prediction_cutoff"), "prediction_cutoff")
+            expected_cutoff = _timestamp(
+                prediction_cutoffs.get(match_id, prediction_cutoffs.get(UUID(match_id))),
+                "prediction_cutoff",
+            )
+            if row_cutoff != expected_cutoff:
+                raise ValueError(f"feature row {match_id} cutoff does not match prediction cutoffs")
+            row_event = _timestamp(feature_row.get("scheduled_event_time"), "scheduled_event_time")
+            if row_event != target_by_id[match_id].event_time.astimezone(timezone.utc):
+                raise ValueError(f"feature row {match_id} event time does not match target fixture")
     rows: list[dict[Any, Any]] = []
 
     for match_id in sorted(features_by_id):
@@ -233,7 +254,8 @@ def build_as_of_training_dataset(
             label_cutoff=label_cutoff_utc,
         )
         target_issues = [
-            issue for issue in selection.unresolved_issues if issue.match_id == UUID(match_id)
+            issue for issue in selection.unresolved_issues
+            if issue.match_id == UUID(match_id) and issue.scope == "selection"
         ]
         if target_issues:
             issue_codes = ", ".join(sorted({issue.code for issue in target_issues}))
@@ -243,8 +265,9 @@ def build_as_of_training_dataset(
         scheduled_event_time = _timestamp(
             feature_row["scheduled_event_time"], "scheduled_event_time"
         )
-        if selection.target_metadata.event_time != scheduled_event_time:
-            raise ValueError(f"target schedule changed between feature and label cutoffs for match {match_id}")
+        label_scheduled_event_time = selection.target_metadata.event_time
+        if label_scheduled_event_time is None:
+            raise ValueError(f"target schedule is unresolved at label cutoff for match {match_id}")
         target_metadata = selection.target_metadata.as_dict()
         target_metadata_evidence: dict[str, dict[str, Any]] = {}
         for field in target_metadata["fields"].values():
@@ -284,8 +307,8 @@ def build_as_of_training_dataset(
             available_at = source.source_available_at
             if available_at is None or available_at > label_cutoff_utc:
                 raise ValueError(f"target label source {source.source_record_id} is unavailable at label_cutoff")
-            if available_at < scheduled_event_time:
-                raise ValueError(f"target label source {source.source_record_id} predates the scheduled event")
+            if available_at < label_scheduled_event_time:
+                raise ValueError(f"target label source {source.source_record_id} predates the label-cutoff schedule")
             try:
                 home_goals = int(observation.result_data["home_goals"])
                 away_goals = int(observation.result_data["away_goals"])
@@ -346,6 +369,8 @@ def build_as_of_training_dataset(
             "match_id": match_id,
             "feature_prediction_cutoff": prediction_cutoff.isoformat(),
             "scheduled_event_time": scheduled_event_time.isoformat(),
+            "scheduled_event_time_at_prediction_cutoff": scheduled_event_time.isoformat(),
+            "scheduled_event_time_at_label_cutoff": label_scheduled_event_time.isoformat(),
             "label_cutoff": label_cutoff_utc.isoformat(),
             "target_match_metadata": target_metadata,
             "label_value": label_value,
@@ -365,7 +390,7 @@ def build_as_of_training_dataset(
             source_data_reference=feature_reference,
             label_evidence=label_evidence,
         )
-        row = feature_row.to_dict()
+        row = feature_row.to_dict() if hasattr(feature_row, "to_dict") else dict(feature_row)
         row.update(feature_values)
         row.update({
             "sport_code": sport_code,
@@ -593,7 +618,11 @@ def validate_training_dataset(dataset: pd.DataFrame) -> pd.DataFrame:
             raise ValueError(f"training row {match_id} label sport/market identity mismatch")
         if _timestamp(label_evidence.get("feature_prediction_cutoff"), "label feature cutoff") != cutoff:
             raise ValueError(f"training row {match_id} label evidence feature cutoff mismatch")
-        if _timestamp(label_evidence.get("scheduled_event_time"), "label scheduled event time") != event_time:
+        prediction_schedule = label_evidence.get(
+            "scheduled_event_time_at_prediction_cutoff",
+            label_evidence.get("scheduled_event_time"),
+        )
+        if _timestamp(prediction_schedule, "label prediction-cutoff scheduled event time") != event_time:
             raise ValueError(f"training row {match_id} label evidence event time mismatch")
         if _timestamp(label_evidence.get("label_cutoff"), "label evidence cutoff") != label_cutoff:
             raise ValueError(f"training row {match_id} label cutoff mismatch")
@@ -608,9 +637,18 @@ def validate_training_dataset(dataset: pd.DataFrame) -> pd.DataFrame:
         if not is_evidence_dict(label_target_fields):
             raise ValueError(f"training row {match_id} label metadata event time mismatch")
         label_target_event = label_target_fields.get("scheduled_event_time")
+        label_schedule_time = _timestamp(
+            label_target_event.get("value") if is_evidence_dict(label_target_event) else None,
+            "label target event time",
+        )
+        declared_label_schedule = label_evidence.get(
+            "scheduled_event_time_at_label_cutoff",
+            label_evidence.get("scheduled_event_time"),
+        )
         if (
             not is_evidence_dict(label_target_event)
-            or _timestamp(label_target_event.get("value"), "label target event time") != event_time
+            or _timestamp(declared_label_schedule, "label-cutoff scheduled event time") != label_schedule_time
+            or label_cutoff < label_schedule_time
         ):
             raise ValueError(f"training row {match_id} label metadata event time mismatch")
         label_row_evidence_by_source: dict[str, dict[Any, Any]] = {}

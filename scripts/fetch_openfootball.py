@@ -3,6 +3,8 @@ import argparse
 import hashlib
 import json
 import logging
+import os
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from collections.abc import Mapping
@@ -16,6 +18,7 @@ from src.ingestion.openfootball_capture import capture_openfootball_snapshot
 from src.source_evidence import build_source_row_evidence
 from src.temporal import (
     load_venue_metadata,
+    resolve_competition_timezone,
     resolve_local_event_time,
     resolve_venue_timezone,
 )
@@ -44,6 +47,63 @@ def _is_json_array(value: object) -> TypeGuard[list[object]]:
     return isinstance(value, list)
 
 
+RETRYABLE_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
+
+
+def _retry_delay(response: Any, attempt: int) -> float:
+    retry_after = response.headers.get("Retry-After")
+    if retry_after:
+        try:
+            return min(60.0, max(0.0, float(retry_after)))
+        except (TypeError, ValueError):
+            pass
+    reset = response.headers.get("X-RateLimit-Reset")
+    if reset:
+        try:
+            return min(60.0, max(1.0, float(reset) - time.time()))
+        except (TypeError, ValueError):
+            pass
+    return min(60.0, float(2 ** (attempt - 1)))
+
+
+def _request_with_retry(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    max_attempts: int = 4,
+    **kwargs: Any,
+):
+    """GET with bounded retry/backoff for transient and rate-limit responses.
+
+    GitHub API calls use ``GITHUB_TOKEN`` or ``GH_TOKEN`` when present; the
+    token is never sent to non-API hosts. Existing ``requests.get`` call sites
+    remain patchable in tests.
+    """
+    request_headers = dict(headers or {})
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token and "api.github.com" in url and "Authorization" not in request_headers:
+        request_headers["Authorization"] = f"Bearer {token}"
+    for attempt in range(1, max_attempts + 1):
+        response = requests.get(url, headers=request_headers, **kwargs)
+        status = getattr(response, "status_code", None)
+        if status is None or status < 400:
+            return response
+        retryable = status in RETRYABLE_HTTP_STATUS
+        if status == 403:
+            remaining = response.headers.get("X-RateLimit-Remaining")
+            retryable = remaining == "0" or "Retry-After" in response.headers
+        if not retryable or attempt >= max_attempts:
+            response.raise_for_status()
+            return response
+        delay = _retry_delay(response, attempt)
+        LOG.warning(
+            "HTTP %s from %s; retrying in %.1fs (attempt %d/%d)",
+            status, url, delay, attempt, max_attempts,
+        )
+        time.sleep(delay)
+    raise RuntimeError(f"request retry loop exhausted for {url}")
+
+
 def source_snapshot_metadata(season: str, league: str) -> SourceSnapshotMetadata:
     """Return the public repository update timestamp for the source file.
 
@@ -51,7 +111,7 @@ def source_snapshot_metadata(season: str, league: str) -> SourceSnapshotMetadata
     time and not proof of when the underlying data first became public.
     """
     path = f"{season}/{LEAGUE_FILES[league]}"
-    response = requests.get(
+    response = _request_with_retry(
         "https://api.github.com/repos/openfootball/football.json/commits",
         params={"path": path, "per_page": 1},
         headers={"Accept": "application/vnd.github+json", "User-Agent": "sports-predictions/0.1"},
@@ -127,7 +187,7 @@ def fetch_matches(
 ) -> Path:
     snapshot = source_snapshot_metadata(season, league)
     url = build_url(season, league, snapshot["source_available_ref"])
-    response = requests.get(url, timeout=30)
+    response = _request_with_retry(url, timeout=30)
     response.raise_for_status()
     snapshot_bytes = response.content
     capture = None
@@ -181,6 +241,11 @@ def fetch_matches(
             venue_country=venue_country,
             venue_timezone=venue_timezone,
         )
+        if timezone_name is None and timezone_basis in {"missing_venue", "missing_venue_timezone"}:
+            timezone_name, timezone_basis = resolve_competition_timezone(
+                league=league,
+                venue_country=venue_country,
+            )
         local_event_time = None
         if raw_date and raw_time:
             parsed = pd.to_datetime(f"{raw_date} {raw_time}", errors="coerce")
@@ -210,8 +275,20 @@ def fetch_matches(
                 "resolution_error": resolution_error,
             })
 
-        score: dict[str, Any] = match.get("score") or {}
-        full_time: list[Any] = score.get("ft") or [None, None]
+        score_value = match.get("score")
+        score = score_value if _is_json_object(score_value) else {}
+        full_time_value = score.get("ft")
+        full_time = (
+            full_time_value
+            if _is_json_array(full_time_value) and len(full_time_value) == 2
+            else [None, None]
+        )
+        half_time_value = score.get("ht")
+        half_time = (
+            half_time_value
+            if _is_json_array(half_time_value) and len(half_time_value) == 2
+            else [None, None]
+        )
         availability: dict[str, Any] = {
             "status": "unknown",
             "basis": None,
@@ -233,6 +310,42 @@ def fetch_matches(
                 "available_ref": snapshot["source_available_ref"],
                 "interpretation": "Capture evidence is not yet validated by strict as-of selection",
             }
+        evidence = build_source_row_evidence(
+            source="openfootball",
+            legacy_source_id=source_id,
+            snapshot_id=snapshot["source_snapshot_id"],
+            snapshot_sha256=snapshot_sha256,
+            source_repository=snapshot["source_repository"],
+            source_file_path=snapshot["source_file_path"],
+            filename=LEAGUE_FILES[league],
+            row_locator={"type": "matches_array_index", "value": index},
+            raw_row_content=match,
+            availability=availability,
+            logical_identity_unavailable_reason=(
+                "OpenFootball rows do not provide a stable provider-issued match identifier"
+            ),
+            adapter_enrichment={
+                "venue_metadata": {
+                    "values": venue or None,
+                    "availability_status": "unknown" if venue else "not_supplied",
+                    "content_hash": None,
+                },
+                "team_identity": {
+                    "home": home_identity,
+                    "away": away_identity,
+                },
+            },
+        )
+        evidence["schedule_enrichment"] = {
+            "availability_status": "unknown",
+            "content_hash": snapshot_sha256,
+            "values": [{
+                "revision": snapshot["source_commit_sha"],
+                "kickoff_utc": event_time.isoformat() if event_time is not None else None,
+                "home_team": str(match.get("team1") or ""),
+                "away_team": str(match.get("team2") or ""),
+            }],
+        }
         raw_reference = json.dumps({
             "provider": "openfootball",
             **({"captured_snapshot_path": capture["snapshot_path"]} if capture else {}),
@@ -250,32 +363,7 @@ def fetch_matches(
             "venue_timezone": timezone_name,
             "timezone_resolution_basis": timezone_basis if event_time is not None else None,
             "event_time_resolution_error": resolution_error,
-            "source_row_evidence": build_source_row_evidence(
-                source="openfootball",
-                legacy_source_id=source_id,
-                snapshot_id=snapshot["source_snapshot_id"],
-                snapshot_sha256=snapshot_sha256,
-                source_repository=snapshot["source_repository"],
-                source_file_path=snapshot["source_file_path"],
-                filename=LEAGUE_FILES[league],
-                row_locator={"type": "matches_array_index", "value": index},
-                raw_row_content=match,
-                availability=availability,
-                logical_identity_unavailable_reason=(
-                    "OpenFootball rows do not provide a stable provider-issued match identifier"
-                ),
-                adapter_enrichment={
-                    "venue_metadata": {
-                        "values": venue or None,
-                        "availability_status": "unknown" if venue else "not_supplied",
-                        "content_hash": None,
-                    },
-                    "team_identity": {
-                        "home": home_identity,
-                        "away": away_identity,
-                    },
-                },
-            ),
+            "source_row_evidence": evidence,
         }, sort_keys=True)
         event_time_text = event_time.isoformat() if event_time is not None else None
         rows.append({
@@ -294,6 +382,8 @@ def fetch_matches(
             "away_team": canonical_team(match.get("team2")),
             "home_goals": full_time[0],
             "away_goals": full_time[1],
+            "half_time_home_goals": half_time[0],
+            "half_time_away_goals": half_time[1],
             "result_finality": {
                 "status": "final" if full_time[0] is not None and full_time[1] is not None else "unknown",
                 "evidence_basis": "openfootball_score_ft",

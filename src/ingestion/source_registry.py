@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 from uuid import UUID, uuid4
@@ -80,7 +81,7 @@ class SourceRegistry:
             if not registration.enabled or registration.capture_interval is None:
                 continue
             latest = _latest_source_run(capture_root, registration.source_key)
-            if latest is None or latest.get("status") != "succeeded":
+            if latest is None or latest.get("status") not in {"succeeded", "duplicate"}:
                 due.append(registration)
                 continue
             last_success = _parse_timestamp(latest["capture_observed_at"])
@@ -105,7 +106,9 @@ class SourceRegistry:
 
 
 def default_source_registry() -> SourceRegistry:
-    """The two currently configured providers; timestamps remain capability-specific."""
+    """Registered providers. football-data.org is enabled only when its API token
+    is configured; unauthenticated capture is deliberately impossible.
+    """
     return SourceRegistry((
         SourceRegistration(
             source_key="openfootball.premier-league",
@@ -130,6 +133,31 @@ def default_source_registry() -> SourceRegistry:
             provenance_class="local-file-snapshot-availability-unknown",
             availability_capabilities=("capture_time_only", "first_observed_at_capture"),
             capture_interval=None,
+        ),
+        SourceRegistration(
+            source_key="football-data.co.uk.premier-league-current",
+            provider="football-data.co.uk",
+            sport="football",
+            competitions=("premier-league",),
+            data_types=("fixtures", "results", "match-statistics"),
+            adapter_entrypoint="src.ingestion.registered_adapters.fdco_download_adapter",
+            reliability_class="public-community-compiled-csv",
+            provenance_class="versioned-response-snapshot-publication-time-unknown",
+            availability_capabilities=("first_observed_at_capture",),
+            capture_interval=timedelta(hours=6),
+        ),
+        SourceRegistration(
+            source_key="football-data.org.premier-league",
+            provider="football-data.org",
+            sport="football",
+            competitions=("premier-league",),
+            data_types=("fixtures", "results"),
+            adapter_entrypoint="src.ingestion.football_data_org_capture.football_data_org_adapter",
+            reliability_class="official-authenticated-api",
+            provenance_class="versioned-api-response-snapshot",
+            availability_capabilities=("first_observed_at_capture",),
+            capture_interval=timedelta(hours=6),
+            enabled=bool(os.environ.get("FOOTBALL_DATA_ORG_TOKEN")),
         ),
     ))
 
@@ -202,7 +230,7 @@ class CaptureOrchestrator:
             if status in {"succeeded", "duplicate"} and self.persist is not None:
                 try:
                     records = (
-                        _attach_capture_evidence(registration, result, artifact)
+                        attach_capture_evidence(registration, result, artifact)
                         if status == "succeeded" else ()
                     )
                     self.persist(registration, result, records)
@@ -344,7 +372,7 @@ def _normalize_lineage(lineage: Mapping[str, tuple[str, ...]] | None) -> dict[st
     return normalized
 
 
-def _attach_capture_evidence(
+def attach_capture_evidence(
     registration: SourceRegistration,
     result: CaptureResult,
     artifact: CaptureArtifact,
@@ -422,3 +450,6 @@ def _attach_capture_evidence(
                     )
         records.append(record)
     return tuple(records)
+
+
+_attach_capture_evidence = attach_capture_evidence
