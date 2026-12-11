@@ -232,8 +232,8 @@ def recovery_test_engine():
                 revision = connection.execute(text("SELECT version_num FROM public.alembic_version")).scalar_one()
                 if database != TEST_DATABASE_NAME or not version.startswith("PostgreSQL 18"):
                     pytest.fail("Capture recovery requires the verified PostgreSQL 18 test database")
-                if revision != "0011_prediction_evaluation":
-                    pytest.fail(f"Capture recovery requires Alembic head 0011, found {revision!r}")
+                if revision != "0012_feature_set_identity":
+                    pytest.fail(f"Capture recovery requires Alembic head 0012, found {revision!r}")
     except Exception:
         engine.dispose()
         raise

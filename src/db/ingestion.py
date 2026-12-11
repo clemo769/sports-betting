@@ -14,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from src.db.as_of import AsOfSelectionService
+from src.db.match_metadata import refresh_canonical_event_time
 from src.db.models import (
     ActiveModel,
     CaptureRun,
@@ -2017,9 +2018,18 @@ def persist_linked_records(
                 inserted_result_observations += 1
 
     session.flush()
+    canonical_schedules_updated = 0
+    for canonical_id in matched_groups:
+        match = session.get(Match, UUID(canonical_id))
+        if match is not None and refresh_canonical_event_time(
+            session, match, updated_at=batch_time
+        ) is not None:
+            canonical_schedules_updated += 1
+    session.flush()
     return {
         "matches_inserted": inserted_matches,
         "source_records_inserted": inserted_source_records,
         "source_records_linked": linked_existing_source_records,
         "result_observations_inserted": inserted_result_observations,
+        "canonical_schedules_updated": canonical_schedules_updated,
     }

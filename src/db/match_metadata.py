@@ -1,14 +1,16 @@
 """Resolve historical match metadata from cutoff-eligible source-row evidence."""
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 from typing import Any
 from uuid import UUID
 
 import pandas as pd
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
-from src.db.models import SourceRecord
+from src.db.models import Match, SourceRecord
 from src.features.temporal_contract import (
     resolve_source_available_at,
     validate_timezone_aware_utc,
@@ -600,3 +602,55 @@ def resolve_match_metadata(
     else:
         overall_availability = "unresolved"
     return ResolvedMatchMetadata(match_id, fields, overall_availability)
+
+
+def refresh_canonical_event_time(
+    session: Session,
+    match: Match,
+    *,
+    updated_at: datetime | None = None,
+) -> datetime | None:
+    """Move the canonical kickoff to the latest verified schedule revision.
+
+    ``Match.event_time`` is the canonical current schedule, not a historical
+    snapshot. The original kickoff and every revision remain immutable in
+    ``SourceRecord`` evidence; this function only projects the latest verified
+    revision onto the canonical row. A conflict or a missing authoritative
+    revision leaves the canonical value unchanged.
+
+    Returns the new event time when the canonical row was updated, else ``None``.
+    """
+    records = [
+        record
+        for record in session.scalars(
+            select(SourceRecord).where(SourceRecord.match_id == match.match_id)
+        )
+        if isinstance(record, SourceRecord)
+    ]
+    candidates: list[tuple[SourceRecord, str]] = []
+    for record in records:
+        reference = _reference(record)
+        try:
+            available_at = resolve_source_available_at(
+                availability_basis=record.availability_basis,
+                source_available_ts=record.source_available_ts,
+                source_published_ts=record.source_published_ts,
+                first_observed_at=record.first_observed_at,
+                snapshot_available_at=record.snapshot_available_at,
+                snapshot_id=reference.get("source_snapshot_id"),
+                snapshot_sha256=reference.get("source_snapshot_sha256"),
+                source_record_id=str(record.source_record_id),
+            )
+        except ValueError:
+            continue
+        if available_at is not None:
+            candidates.append((record, "verified"))
+    if not candidates:
+        return None
+    resolved = resolve_match_metadata(match.match_id, candidates)
+    resolved_event_time = resolved.event_time
+    if resolved_event_time is None or resolved_event_time == match.event_time:
+        return None
+    match.event_time = resolved_event_time
+    match.updated_at = updated_at or datetime.now(timezone.utc)
+    return resolved_event_time

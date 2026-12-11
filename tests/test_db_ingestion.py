@@ -354,6 +354,7 @@ def test_ingestion_persists_verified_match_and_source_provenance():
         "source_records_inserted": 2,
         "source_records_linked": 0,
         "result_observations_inserted": 2,
+        "canonical_schedules_updated": 0,
     }
     assert len(matches) == 1
     assert matches[0].event_time.tzinfo is timezone.utc

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -11,6 +12,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 import pandas as pd
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from scripts.fetch_openfootball import fdco_season
 from src.db.as_of import AsOfSelectionRepository, AsOfSelectionService
@@ -43,6 +45,23 @@ def _timestamp(value: Any, field: str) -> datetime:
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         raise ValueError(f"{field} must be timezone-aware")
     return parsed.astimezone(timezone.utc)
+
+
+def snapshot_evidence_fingerprint(source_data_reference: dict[str, Any]) -> str:
+    """Deterministic fingerprint of the exact pre-match evidence selection."""
+    return hashlib.sha256(
+        json.dumps(
+            source_data_reference,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def snapshot_horizon_is_valid(*, created_at: datetime, cutoff: datetime) -> bool:
+    """A strict snapshot must be persisted strictly before its own cutoff."""
+    return created_at.astimezone(timezone.utc) < cutoff.astimezone(timezone.utc)
 
 
 def _json_feature_value(value: Any) -> float | None:
@@ -216,6 +235,7 @@ def main() -> int:
         "candidates": 0,
         "created": 0,
         "already_present": 0,
+        "skipped_after_cutoff": 0,
         "failed": 0,
         "failures": [],
         "snapshots": [],
@@ -241,18 +261,10 @@ def main() -> int:
             try:
                 event_time_utc = match.event_time.astimezone(timezone.utc)
                 cutoff = event_time_utc - timedelta(seconds=args.cutoff_offset_seconds)
-                existing_snapshot = session.scalar(
-                    select(FeatureSet).where(
-                        FeatureSet.match_id == match_id,
-                        FeatureSet.prediction_cutoff == cutoff,
-                        FeatureSet.feature_version == args.feature_version,
-                        FeatureSet.feature_generation_version == args.feature_generation_version,
-                        FeatureSet.schema_version == args.schema_version,
-                        FeatureSet.prediction_mode == PredictionMode.STRICT_PRE_MATCH.value,
-                    ).limit(1)
-                )
-                if existing_snapshot is not None:
-                    summary["already_present"] += 1
+                if not snapshot_horizon_is_valid(
+                    created_at=datetime.now(timezone.utc), cutoff=cutoff
+                ):
+                    summary["skipped_after_cutoff"] += 1
                     continue
                 payload = build_snapshot_payload(
                     match,
@@ -263,25 +275,42 @@ def main() -> int:
                     feature_generation_version=args.feature_generation_version,
                 )
                 existing = session.get(FeatureSet, payload["feature_set_id"])
-                item = persist_snapshot(
-                    session,
-                    payload,
-                    feature_version=args.feature_version,
-                    schema_version=args.schema_version,
-                    feature_generation_version=args.feature_generation_version,
-                )
-                session.commit()
+                try:
+                    # A savepoint makes concurrent/idempotent insertion safe without
+                    # discarding unrelated pending work in this session.
+                    with session.begin_nested():
+                        item = persist_snapshot(
+                            session,
+                            payload,
+                            feature_version=args.feature_version,
+                            schema_version=args.schema_version,
+                            feature_generation_version=args.feature_generation_version,
+                        )
+                    session.commit()
+                except IntegrityError:
+                    session.rollback()
+                    item = session.get(FeatureSet, payload["feature_set_id"])
+                    if item is None:
+                        raise
+                    existing = item
+                    session.commit()
                 if existing is None:
                     summary["created"] += 1
                 else:
                     summary["already_present"] += 1
                 if len(summary["snapshots"]) < 10:
+                    source_reference = payload["source_data_reference"]
+                    source_ids = source_reference.get("source_record_ids", [])
+                    observation_ids = source_reference.get("result_observation_ids", [])
                     summary["snapshots"].append({
                         "match_id": str(item.match_id),
                         "feature_set_id": str(item.feature_set_id),
                         "prediction_cutoff": item.prediction_cutoff.isoformat(),
                         "scheduled_event_time_at_cutoff": item.scheduled_event_time_at_cutoff.isoformat() if item.scheduled_event_time_at_cutoff else None,
                         "artifact_content_hash": item.artifact_content_hash,
+                        "evidence_fingerprint": snapshot_evidence_fingerprint(source_reference),
+                        "source_record_count": len(source_ids) if isinstance(source_ids, list) else None,
+                        "result_observation_count": len(observation_ids) if isinstance(observation_ids, list) else None,
                         "created_at": item.created_at.isoformat() if item.created_at else None,
                     })
             except Exception as error:  # noqa: BLE001

@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-import pandas as pd
 from sqlalchemy import func, select
 
 from src.db.as_of import AsOfSelectionRepository, AsOfSelectionService
@@ -18,17 +17,16 @@ from src.db.lifecycle import validate_observation_finality
 from src.db.models import CaptureRun, Match, PredictionAttempt, ResultObservation, SourceRecord
 from src.db.result_finality import validate_observation_time_evidence
 from src.db.session import session_scope
-from src.features.feature_builder import build_as_of_features
-from src.features.training_data import (
-    TRAINING_FEATURE_COLUMNS,
-    _market_result_values,
-    build_as_of_training_dataset,
-    validate_training_dataset,
+from src.features.prospective_training import (
+    feature_row_from_snapshot,
+    load_strict_snapshots,
+    snapshot_staleness,
+    verify_market_dataset_manifest,
 )
+from src.features.training_data import _market_result_values
 from src.market_contracts import DATASET_MARKET_KEYS, REQUIRED_MARKETS
 from src.models.artifact_storage import read_verified_bytes
 from scripts.fetch_openfootball import fdco_season
-from src.temporal import PredictionMode
 
 
 REQUIRED_DATASET_MARKETS = (
@@ -273,14 +271,6 @@ def _market_value_map(result_data: dict[str, Any]) -> dict[str, Any]:
     return values
 
 
-def _candidate_cutoff(records: list[SourceRecord]) -> datetime | None:
-    candidates = [
-        cutoff for record in records
-        if (cutoff := _verified_schedule_cutoff(record)) is not None
-    ]
-    return min(candidates) if candidates else None
-
-
 def _reason_code(error: Exception) -> str:
     message = str(error).casefold()
     for key in (
@@ -292,6 +282,129 @@ def _reason_code(error: Exception) -> str:
     return type(error).__name__.casefold()
 
 
+def _as_utc(value: datetime, field: str) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{field} must be timezone-aware")
+    return value.astimezone(timezone.utc)
+
+
+def _snapshot_lifecycle(
+    session,
+    *,
+    matches: list[Match],
+    snapshots_by_match: dict[UUID, list[Any]],
+) -> dict[str, Any]:
+    matches_by_id = {match.match_id: match for match in matches}
+    counts: Counter[str] = Counter()
+    per_match: dict[str, dict[str, Any]] = {}
+    for match_id, snapshots in snapshots_by_match.items():
+        match = matches_by_id.get(match_id)
+        if match is None:
+            counts["orphan_snapshots"] += len(snapshots)
+            continue
+        kickoff = _as_utc(match.event_time, "match.event_time")
+        valid = []
+        schedule_superseded = 0
+        for snapshot in snapshots:
+            counts["strict_snapshot_count"] += 1
+            if snapshot.scheduled_event_time_at_cutoff is None or snapshot.created_at is None:
+                counts["snapshot_missing_horizon"] += 1
+                continue
+            cutoff = _as_utc(snapshot.prediction_cutoff, "prediction_cutoff")
+            scheduled = _as_utc(
+                snapshot.scheduled_event_time_at_cutoff,
+                "scheduled_event_time_at_cutoff",
+            )
+            created_at = _as_utc(snapshot.created_at, "snapshot.created_at")
+            if cutoff >= scheduled or created_at >= cutoff:
+                counts["snapshot_cutoff_violation"] += 1
+                continue
+            if scheduled != kickoff:
+                schedule_superseded += 1
+                counts["snapshot_schedule_superseded"] += 1
+                continue
+            try:
+                feature_row_from_snapshot(snapshot)
+            except (ValueError, TypeError) as error:
+                counts["snapshot_invalid_payload"] += 1
+                per_match.setdefault(str(match_id), {"invalid_payload_reasons": Counter()})[
+                    "invalid_payload_reasons"
+                ][_reason_code(error)] += 1
+                continue
+            valid.append(snapshot)
+        counts["valid_pre_match_snapshot_count"] += len(valid)
+        if valid:
+            counts["matches_with_valid_snapshot"] += 1
+            for snapshot in valid:
+                if snapshot_staleness(session, snapshot)["stale"]:
+                    counts["stale_snapshot_count"] += 1
+            latest = valid[-1]
+            staleness = snapshot_staleness(session, latest)
+            if staleness["stale"]:
+                counts["matches_with_stale_latest_snapshot"] += 1
+            per_match[str(match_id)] = {
+                "snapshot_count": len(snapshots),
+                "valid_snapshot_count": len(valid),
+                "latest_feature_set_id": str(latest.feature_set_id),
+                "latest_stale": staleness["stale"],
+                "latest_evidence_horizon": staleness["evidence_horizon"],
+                "latest_eligible_source_available_at": staleness["latest_eligible_source_available_at"],
+            }
+        else:
+            counts["matches_without_valid_snapshot"] += 1
+            if schedule_superseded:
+                counts["matches_with_schedule_superseded_only"] += 1
+    return {"counts": dict(sorted(counts.items())), "per_match": per_match}
+
+
+def _persisted_market_dataset(
+    dataset_dir: Path | None,
+    *,
+    market_key: str,
+    league: str,
+    season_code: str,
+) -> dict[str, Any]:
+    if dataset_dir is None:
+        return {
+            "status": "not_configured",
+            "valid": False,
+            "reason": "dataset directory was not provided",
+            "row_count": 0,
+            "dataset_sha256": None,
+            "artifact_path": None,
+            "manifest_path": None,
+            "manifest": None,
+        }
+    verification = verify_market_dataset_manifest(
+        dataset_dir / market_key / "manifest.json",
+        market_key=market_key,
+        league=league,
+        season=season_code,
+    )
+    if not verification["valid"]:
+        return {
+            "status": "invalid",
+            "valid": False,
+            "reason": verification["reason"],
+            "row_count": 0,
+            "dataset_sha256": None,
+            "artifact_path": None,
+            "manifest_path": verification["manifest_path"],
+            "manifest": None,
+        }
+    manifest = verification["manifest"] or {}
+    return {
+        "status": manifest.get("status", "unknown"),
+        "valid": True,
+        "reason": None,
+        "row_count": verification["row_count"],
+        "dataset_sha256": verification["dataset_sha256"],
+        "artifact_path": verification["artifact_path"],
+        "manifest_path": verification["manifest_path"],
+        "manifest": manifest,
+    }
+
+
 def _evidence_readiness(
     session,
     *,
@@ -299,52 +412,34 @@ def _evidence_readiness(
     season: str,
     now: datetime,
     minimum_training_examples: int,
+    dataset_dir: Path | None,
 ) -> dict[str, Any]:
-    matches = list(session.scalars(select(Match).where(Match.league == league, Match.season == fdco_season(season))))
+    season_code = fdco_season(season)
+    matches = list(session.scalars(
+        select(Match).where(Match.league == league, Match.season == season_code)
+    ))
     records = list(session.scalars(select(SourceRecord).where(SourceRecord.match_id.is_not(None))))
     records_by_match: dict[UUID, list[SourceRecord]] = defaultdict(list)
     for record in records:
         if record.match_id is not None:
             records_by_match[record.match_id].append(record)
     selector = AsOfSelectionService(AsOfSelectionRepository(session))
-    cutoffs = {
-        match.match_id: cutoff
-        for match in matches
-        if (cutoff := _candidate_cutoff(records_by_match.get(match.match_id, []))) is not None
-    }
-    feature_rows: dict[UUID, dict[str, Any]] = {}
-    feature_reasons: Counter[str] = Counter()
-    for match in matches:
-        cutoff = cutoffs.get(match.match_id)
-        if cutoff is None:
-            feature_reasons["no_verified_prospective_schedule_cutoff"] += 1
-            continue
-        try:
-            frame = build_as_of_features(
-                [match],
-                as_of_selector=selector,
-                prediction_cutoffs={match.match_id: cutoff},
-                prediction_mode=PredictionMode.STRICT_PRE_MATCH,
-                feature_version="prospective-readiness-v1",
-                schema_version="prospective-readiness-v1",
-                feature_generation_version="readiness-report-v1",
-            )
-            row = frame.iloc[0].to_dict()
-            reference = json.loads(str(row["source_data_reference_json"]))
-            source_ids = reference.get("source_record_ids")
-            availability = reference.get("source_availability_evidence")
-            if not isinstance(source_ids, list) or not source_ids:
-                feature_reasons["no_eligible_pre_match_source_records"] += 1
-                continue
-            if not isinstance(availability, list) or any(
-                not isinstance(item, dict) or item.get("availability_status") != "verified"
-                for item in availability
-            ):
-                feature_reasons["feature_availability_unverified"] += 1
-                continue
-            feature_rows[match.match_id] = row
-        except Exception as error:
-            feature_reasons[_reason_code(error)] += 1
+
+    snapshots_by_match = load_strict_snapshots(
+        session,
+        league=league,
+        season_code=season_code,
+    )
+    snapshot_lifecycle = _snapshot_lifecycle(
+        session,
+        matches=matches,
+        snapshots_by_match=snapshots_by_match,
+    )
+    records_by_source_id = {record.source_record_id: record for record in records}
+    verified_final_observations = sum(
+        1 for observation in session.scalars(select(ResultObservation))
+        if is_final_observation(observation, records_by_source_id)
+    )
 
     label_rows_by_match: dict[UUID, list[dict[str, Any]]] = {}
     label_reasons: Counter[str] = Counter()
@@ -393,57 +488,72 @@ def _evidence_readiness(
             if len(valid_outcomes) == 1:
                 label_available.add(match.match_id)
 
-        eligible_examples = []
-        exclusions: Counter[str] = Counter()
-        for match in matches:
-            if match.match_id not in cutoffs:
-                exclusions["no_verified_prospective_schedule_cutoff"] += 1
-                continue
-            if match.match_id not in feature_rows:
-                exclusions["pre_match_feature_evidence_ineligible"] += 1
-                continue
-            if match.match_id not in label_available:
-                exclusions["label_unavailable_or_incomplete"] += 1
-                continue
-            try:
-                dataset = build_as_of_training_dataset(
-                    [match],
-                    as_of_selector=selector,
-                    prediction_cutoffs={match.match_id: cutoffs[match.match_id]},
-                    label_cutoff=now,
-                    feature_version="prospective-readiness-v1",
-                    schema_version="prospective-readiness-v1",
-                    feature_generation_version="readiness-report-v1",
-                    market_key=market_key,
-                )
-                dataset = validate_training_dataset(dataset)
-                if dataset.empty:
-                    exclusions["strict_dataset_empty"] += 1
-                elif not all(pd.notna(dataset.iloc[0].get(column)) for column in TRAINING_FEATURE_COLUMNS):
-                    exclusions["required_feature_values_missing"] += 1
-                else:
-                    eligible_examples.append(dataset.iloc[0])
-            except Exception as error:
-                exclusions[_reason_code(error)] += 1
-
-        event_dates = [pd.Timestamp(row["match_date_utc"]).date().isoformat() for row in eligible_examples]
-        count = len(eligible_examples)
+        persisted = _persisted_market_dataset(
+            dataset_dir,
+            market_key=market_key,
+            league=league,
+            season_code=season_code,
+        )
+        persisted_rows = int(persisted["row_count"]) if persisted["valid"] else 0
+        manifest = persisted["manifest"] or {}
+        event_times = manifest.get("scheduled_event_times") or []
+        event_dates = sorted(
+            str(value)[:10] for value in event_times if isinstance(value, str) and value
+        )
+        if not persisted["valid"]:
+            readiness = (
+                "no_persisted_dataset"
+                if dataset_dir is None
+                else "dataset_invalid"
+            )
+        elif manifest.get("status") == "empty" or persisted_rows == 0:
+            readiness = "no_eligible_examples"
+        elif persisted_rows >= minimum_training_examples:
+            readiness = "enough_evidence_to_attempt_training"
+        else:
+            readiness = "accumulating_evidence"
         market_reports[market_key] = {
             "market_identity_sha256": contract.identity_sha256,
             "canonical_matches_available": len(matches),
             "matches_with_complete_target_statistics": len(complete_stats),
             "matches_with_defensible_label_availability": len(label_available),
-            "matches_with_eligible_pre_match_feature_evidence": len(feature_rows),
-            "matches_excluded": len(matches) - count,
-            "exclusion_reasons": dict(sorted(exclusions.items())),
-            "complete_strict_training_examples": count,
-            "earliest_eligible_event_date": min(event_dates) if event_dates else None,
-            "latest_eligible_event_date": max(event_dates) if event_dates else None,
-            "training_readiness": (
-                "enough_evidence_to_attempt_training"
-                if count >= minimum_training_examples
-                else "accumulating_evidence" if count else "no_eligible_examples"
+            "strict_snapshots": snapshot_lifecycle["counts"].get("strict_snapshot_count", 0),
+            "valid_pre_match_snapshots": snapshot_lifecycle["counts"].get(
+                "valid_pre_match_snapshot_count", 0
             ),
+            "stale_snapshots": snapshot_lifecycle["counts"].get("stale_snapshot_count", 0),
+            "schedule_superseded_snapshots": snapshot_lifecycle["counts"].get(
+                "snapshot_schedule_superseded", 0
+            ),
+            "matches_with_valid_snapshot": snapshot_lifecycle["counts"].get(
+                "matches_with_valid_snapshot", 0
+            ),
+            "matches_without_valid_snapshot": snapshot_lifecycle["counts"].get(
+                "matches_without_valid_snapshot", 0
+            ),
+            "persisted_dataset": {
+                key: persisted[key]
+                for key in (
+                    "status",
+                    "valid",
+                    "reason",
+                    "row_count",
+                    "dataset_sha256",
+                    "artifact_path",
+                    "manifest_path",
+                )
+            },
+            "persisted_strict_training_examples": persisted_rows,
+            "stale_selected_snapshots": int(manifest.get("stale_selected_snapshots") or 0),
+            "exclusion_reasons": (
+                manifest.get("exclusions")
+                if isinstance(manifest.get("exclusions"), dict)
+                else {}
+            ),
+            "earliest_eligible_event_date": event_dates[0] if event_dates else None,
+            "latest_eligible_event_date": event_dates[-1] if event_dates else None,
+            "training_readiness": readiness,
+            "readiness_basis": "persisted_strict_prospective_dataset",
             "minimum_training_examples": minimum_training_examples,
             "model_activation_performed": False,
         }
@@ -452,14 +562,22 @@ def _evidence_readiness(
         "season": season,
         "label_cutoff": now.isoformat(),
         "match_count": len(matches),
-        "eligible_schedule_cutoff_count": len(cutoffs),
-        "pre_match_feature_exclusion_reasons": dict(sorted(feature_reasons.items())),
+        "verified_final_result_observations": verified_final_observations,
+        "snapshot_lifecycle": snapshot_lifecycle,
         "label_exclusion_reasons": dict(sorted(label_reasons.items())),
+        "readiness_basis": "persisted_strict_prospective_dataset",
         "markets": market_reports,
     }
 
 
-def build_report(session, *, league: str, season: str, minimum_training_examples: int) -> dict[str, Any]:
+def build_report(
+    session,
+    *,
+    league: str,
+    season: str,
+    minimum_training_examples: int,
+    dataset_dir: Path | None = None,
+) -> dict[str, Any]:
     now = datetime.now(timezone.utc)
     health = _capture_health(session, now=now)
     readiness = _evidence_readiness(
@@ -468,6 +586,7 @@ def build_report(session, *, league: str, season: str, minimum_training_examples
         season=season,
         now=now,
         minimum_training_examples=minimum_training_examples,
+        dataset_dir=dataset_dir,
     )
     return {"source_health": health, "evidence_readiness": readiness}
 
@@ -478,6 +597,16 @@ def main() -> None:
     parser.add_argument("--league", default="premier-league")
     parser.add_argument("--season", required=True, help="Season such as 2026-27")
     parser.add_argument("--minimum-training-examples", type=int, default=100)
+    parser.add_argument(
+        "--dataset-dir",
+        type=Path,
+        help="Directory containing persisted per-market prospective datasets and manifests",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        help="Optional path for the JSON health report",
+    )
     args = parser.parse_args()
     if args.minimum_training_examples < 1:
         parser.error("--minimum-training-examples must be positive")
@@ -487,8 +616,13 @@ def main() -> None:
             league=args.league,
             season=args.season,
             minimum_training_examples=args.minimum_training_examples,
+            dataset_dir=args.dataset_dir,
         )
-        print(json.dumps(report, sort_keys=True, indent=2, allow_nan=False))
+        payload = json.dumps(report, sort_keys=True, indent=2, allow_nan=False)
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(payload + "\n", encoding="utf-8")
+        print(payload)
 
 
 if __name__ == "__main__":

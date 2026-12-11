@@ -185,6 +185,24 @@ class FeatureSet(Base):
             "match_id",
             text("prediction_cutoff DESC"),
         ),
+        Index(
+            "uq_feature_set_strict_content_identity",
+            "match_id",
+            "prediction_cutoff",
+            "artifact_content_hash",
+            unique=True,
+            postgresql_where=text(
+                "prediction_mode = 'STRICT_PRE_MATCH' "
+                "AND artifact_content_hash IS NOT NULL"
+            ),
+        ),
+        Index(
+            "ix_feature_set_strict_match_cutoff",
+            "match_id",
+            text("prediction_cutoff DESC"),
+            text("created_at DESC"),
+            postgresql_where=text("prediction_mode = 'STRICT_PRE_MATCH'"),
+        ),
         Index("ix_feature_set_version_schema", "feature_version", "schema_version"),
         Index("ix_feature_set_created_at", "created_at"),
     )

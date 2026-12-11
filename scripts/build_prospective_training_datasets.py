@@ -10,8 +10,11 @@ from scripts.fetch_openfootball import fdco_season
 from src.db.session import session_scope
 from src.features.prospective_training import (
     MARKET_KEYS,
+    STRICT_PROSPECTIVE_DATASET_KIND,
     build_market_dataset_from_snapshots,
     load_strict_snapshots,
+    persist_market_dataset,
+    verify_market_dataset_manifest,
 )
 
 
@@ -35,9 +38,11 @@ def main() -> int:
     label_cutoff = label_cutoff.astimezone(timezone.utc)
     season_code = fdco_season(args.season)
     summary = {
+        "dataset_kind": STRICT_PROSPECTIVE_DATASET_KIND,
         "label_cutoff": label_cutoff.isoformat(),
         "league": args.league,
         "season": args.season,
+        "output_dir": str(args.output_dir) if args.output_dir is not None else None,
         "markets": {},
     }
     if args.output_dir is not None:
@@ -63,18 +68,52 @@ def main() -> int:
                 feature_generation_version=args.feature_generation_version,
             )
             rows = report.pop("rows")
-            summary["markets"][market_key] = {
+            market_summary = {
                 **report,
                 "snapshot_matches_available": len(snapshots),
             }
-            if args.output_dir is not None and not rows.empty:
-                market_dir = args.output_dir / market_key
-                market_dir.mkdir(parents=True, exist_ok=True)
-                rows.to_parquet(market_dir / "features.parquet", index=False)
+            if args.output_dir is not None:
+                manifest = persist_market_dataset(
+                    rows,
+                    market_key=market_key,
+                    league=args.league,
+                    season=season_code,
+                    output_dir=args.output_dir,
+                    exclusions=report.get("exclusions"),
+                    candidate_snapshots=report.get("candidate_snapshots", 0),
+                    considered_snapshots=report.get("considered_snapshots", 0),
+                    stale_selected_snapshots=report.get("stale_selected_snapshots", 0),
+                )
+                market_summary["persisted_manifest"] = str(
+                    args.output_dir / market_key / "manifest.json"
+                )
+                market_summary["persisted_status"] = manifest["status"]
+                market_summary["persisted_row_count"] = manifest["row_count"]
+                market_summary["dataset_sha256"] = manifest["dataset_sha256"]
+            summary["markets"][market_key] = market_summary
     if args.output_dir is not None:
+        verification_failures = []
+        for market_key in MARKET_KEYS:
+            verification = verify_market_dataset_manifest(
+                args.output_dir / market_key / "manifest.json",
+                market_key=market_key,
+                league=args.league,
+                season=season_code,
+            )
+            summary["markets"][market_key]["artifact_verified"] = verification["valid"]
+            if not verification["valid"]:
+                verification_failures.append(
+                    f"{market_key}: {verification['reason']}"
+                )
+        summary["artifact_verification_failures"] = verification_failures
         report_path = args.output_dir / "prospective_training_report.json"
-        report_path.write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
-    print(json.dumps(summary, indent=2, default=str))
+        report_path.write_text(
+            json.dumps(summary, indent=2, sort_keys=True, default=str),
+            encoding="utf-8",
+        )
+    print(json.dumps(summary, indent=2, sort_keys=True, default=str))
+    if args.output_dir is not None and summary["artifact_verification_failures"]:
+        return 1
     return 0
 
 

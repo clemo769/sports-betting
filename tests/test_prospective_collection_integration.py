@@ -171,8 +171,8 @@ def prospective_test_engine():
                 revision = connection.execute(text("SELECT version_num FROM public.alembic_version")).scalar_one()
                 if database != TEST_DATABASE_NAME or not version.startswith("PostgreSQL 18"):
                     pytest.fail("Prospective integration requires the verified PostgreSQL 18 test database")
-                if revision != "0011_prediction_evaluation":
-                    pytest.fail(f"Prospective integration requires Alembic head 0011, found {revision!r}")
+                if revision != "0012_feature_set_identity":
+                    pytest.fail(f"Prospective integration requires Alembic head 0012, found {revision!r}")
     except Exception:
         engine.dispose()
         raise
@@ -392,7 +392,7 @@ def test_prospective_capture_link_revision_stats_and_synthetic_exclusion(
                 revision_link = link_latest_captures(session, league="premier-league", season=SEASON)
                 assert revision_link["matches_inserted"] == 0
                 revised_target = session.get(Match, target_match_id)
-                assert revised_target.event_time == target_event
+                assert revised_target.event_time == revised_target_event
                 revised_sources = list(session.scalars(select(SourceRecord).where(
                     SourceRecord.match_id == target_match_id
                 )))

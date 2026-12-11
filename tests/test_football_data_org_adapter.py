@@ -568,8 +568,8 @@ def football_data_org_test_engine():
                 ).scalar_one()
                 if not version.startswith("PostgreSQL 18"):
                     pytest.skip("football-data.org integration requires PostgreSQL 18")
-                if revision != "0011_prediction_evaluation":
-                    pytest.skip(f"football-data.org integration requires Alembic head 0011, found {revision!r}")
+                if revision != "0012_feature_set_identity":
+                    pytest.skip(f"football-data.org integration requires Alembic head 0012, found {revision!r}")
     except Exception:
         engine.dispose()
         raise

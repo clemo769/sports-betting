@@ -72,7 +72,7 @@ from src.temporal import PredictionMode
 
 
 TEST_DATABASE_NAME = "sports_predictions_test"
-EXPECTED_MIGRATION_HEAD = "0011_prediction_evaluation"
+EXPECTED_MIGRATION_HEAD = "0012_feature_set_identity"
 MARKET_DEFINITION = MarketDefinition(
     sport_code="football",
     market_code="OVER_UNDER_GOALS",

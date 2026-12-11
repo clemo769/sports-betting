@@ -43,6 +43,7 @@ jobs:
         env:
           SPORTS_PREDICTIONS_DATABASE_URL: ${{ secrets.SPORTS_PREDICTIONS_DATABASE_URL }}
           SPORTS_CAPTURE_ROOT: ${{ vars.SPORTS_CAPTURE_ROOT }}
+          SPORTS_PROSPECTIVE_DATASET_ROOT: ${{ vars.SPORTS_PROSPECTIVE_DATASET_ROOT }}
         run: |
           if [[ -z "$SPORTS_PREDICTIONS_DATABASE_URL" ]]; then
             echo "::error::Configure the SPORTS_PREDICTIONS_DATABASE_URL repository secret."
@@ -50,6 +51,10 @@ jobs:
           fi
           if [[ -z "$SPORTS_CAPTURE_ROOT" ]]; then
             echo "::error::Configure SPORTS_CAPTURE_ROOT as a durable path on the self-hosted runner."
+            exit 1
+          fi
+          if [[ -z "$SPORTS_PROSPECTIVE_DATASET_ROOT" ]]; then
+            echo "::error::Configure SPORTS_PROSPECTIVE_DATASET_ROOT as a durable path on the self-hosted runner."
             exit 1
           fi
 
@@ -71,7 +76,6 @@ jobs:
           run-due
 
       - name: Preserve strict pre-match feature snapshots
-        if: always() && steps.config.outcome == 'success'
         shell: bash
         env:
           SPORTS_PREDICTIONS_DATABASE_URL: ${{ secrets.SPORTS_PREDICTIONS_DATABASE_URL }}
@@ -83,25 +87,41 @@ jobs:
           --season "$PREMIER_LEAGUE_SEASON"
 
       - name: Rebuild strict prospective training datasets
-        if: always() && steps.config.outcome == 'success'
         shell: bash
         env:
           SPORTS_PREDICTIONS_DATABASE_URL: ${{ secrets.SPORTS_PREDICTIONS_DATABASE_URL }}
+          SPORTS_PROSPECTIVE_DATASET_ROOT: ${{ vars.SPORTS_PROSPECTIVE_DATASET_ROOT }}
           PREMIER_LEAGUE_SEASON: ${{ inputs.season || vars.PREMIER_LEAGUE_SEASON || '2026-27' }}
         run: >-
           python -m scripts.build_prospective_training_datasets
           --database-url "$SPORTS_PREDICTIONS_DATABASE_URL"
           --league premier-league
           --season "$PREMIER_LEAGUE_SEASON"
+          --output-dir "$SPORTS_PROSPECTIVE_DATASET_ROOT/$PREMIER_LEAGUE_SEASON"
 
       - name: Report source health and strict readiness
-        if: always() && steps.config.outcome == 'success'
         shell: bash
         env:
           SPORTS_PREDICTIONS_DATABASE_URL: ${{ secrets.SPORTS_PREDICTIONS_DATABASE_URL }}
+          SPORTS_PROSPECTIVE_DATASET_ROOT: ${{ vars.SPORTS_PROSPECTIVE_DATASET_ROOT }}
           PREMIER_LEAGUE_SEASON: ${{ inputs.season || vars.PREMIER_LEAGUE_SEASON || '2026-27' }}
         run: >-
           python -m scripts.report_prospective_health
           --database-url "$SPORTS_PREDICTIONS_DATABASE_URL"
           --league premier-league
           --season "$PREMIER_LEAGUE_SEASON"
+          --dataset-dir "$SPORTS_PROSPECTIVE_DATASET_ROOT/$PREMIER_LEAGUE_SEASON"
+          --output "$SPORTS_PROSPECTIVE_DATASET_ROOT/$PREMIER_LEAGUE_SEASON/prospective_health_report.json"
+
+      - name: Upload prospective dataset artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: prospective-datasets-${{ inputs.season || vars.PREMIER_LEAGUE_SEASON || '2026-27' }}
+          path: |
+            ${{ vars.SPORTS_PROSPECTIVE_DATASET_ROOT }}/${{ inputs.season || vars.PREMIER_LEAGUE_SEASON || '2026-27' }}/prospective_training_report.json
+            ${{ vars.SPORTS_PROSPECTIVE_DATASET_ROOT }}/${{ inputs.season || vars.PREMIER_LEAGUE_SEASON || '2026-27' }}/prospective_health_report.json
+            ${{ vars.SPORTS_PROSPECTIVE_DATASET_ROOT }}/${{ inputs.season || vars.PREMIER_LEAGUE_SEASON || '2026-27' }}/market_*/dataset-*.parquet
+            ${{ vars.SPORTS_PROSPECTIVE_DATASET_ROOT }}/${{ inputs.season || vars.PREMIER_LEAGUE_SEASON || '2026-27' }}/market_*/manifest.json
+          if-no-files-found: warn
+          retention-days: 90

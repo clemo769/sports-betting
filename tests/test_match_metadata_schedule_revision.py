@@ -13,7 +13,12 @@ from datetime import datetime, timedelta, timezone
 import json
 from uuid import uuid4
 
-from src.db.match_metadata import ResolvedMatchMetadata, resolve_match_metadata, source_record_metadata
+from src.db.match_metadata import (
+    ResolvedMatchMetadata,
+    refresh_canonical_event_time,
+    resolve_match_metadata,
+    source_record_metadata,
+)
 from src.db.models import Match, SourceRecord
 from src.normalization.team_aliases import team_identity_evidence
 from src.source_evidence import build_source_row_evidence
@@ -379,6 +384,55 @@ def test_actual_kickoff_not_used_as_scheduled_kickoff():
     assert result.field("scheduled_time").value == REV_1_KICKOFF
     assert result.field("actual_event_time").value == actual
     assert result.field("actual_event_time").value != result.field("scheduled_time").value
+
+
+# --- Canonical schedule projection ---
+
+
+class _ScheduleSession:
+    def __init__(self, records):
+        self.records = records
+
+    def scalars(self, statement):
+        return list(self.records)
+
+
+def test_refresh_canonical_event_time_moves_match_to_latest_verified_revision():
+    match = make_match(event_time=REV_1_KICKOFF)
+    original = make_source_record(
+        match, schedule_revision="rev-1", available_at=REV_1_AVAILABLE, kickoff_utc=REV_1_KICKOFF
+    )
+    revised = make_source_record(
+        match, schedule_revision="rev-2", available_at=REV_2_AVAILABLE, kickoff_utc=REV_2_KICKOFF
+    )
+    updated_at = CUTOFF + timedelta(minutes=5)
+
+    result = refresh_canonical_event_time(
+        _ScheduleSession([original, revised]),
+        match,
+        updated_at=updated_at,
+    )
+
+    assert result == REV_2_KICKOFF
+    assert match.event_time == REV_2_KICKOFF
+    assert match.updated_at == updated_at
+    # The immutable evidence still carries both revisions.
+    assert original.raw_reference != revised.raw_reference
+
+
+def test_refresh_canonical_event_time_preserves_match_on_schedule_conflict():
+    match = make_match(event_time=REV_1_KICKOFF)
+    conflict_a = make_source_record(
+        match, schedule_revision="rev-1", available_at=REV_2_AVAILABLE, kickoff_utc=REV_1_KICKOFF
+    )
+    conflict_b = make_source_record(
+        match, schedule_revision="rev-2", available_at=REV_2_AVAILABLE, kickoff_utc=REV_2_KICKOFF
+    )
+
+    result = refresh_canonical_event_time(_ScheduleSession([conflict_a, conflict_b]), match)
+
+    assert result is None
+    assert match.event_time == REV_1_KICKOFF
 
 
 # Requirement 7: team identity and non-schedule metadata resolution preserved.
